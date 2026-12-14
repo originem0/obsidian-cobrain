@@ -5,6 +5,7 @@ import { DEFAULT_SETTINGS } from "../../src/settings";
 import { newSession, ChatSession } from "../../src/chat/session";
 import { SessionStore } from "../../src/chat/sessionStore";
 import { Platform, TFile, Notice } from "obsidian";
+import { fnv1a64 } from "../../src/util/hash";
 import "./settings";
 
 const w = window as any;
@@ -53,7 +54,7 @@ Object.assign(plugin, {
     await persist(session, immediate);
   },
   reportError: (e: any) => errors.push(e.message), openPluginSettings: () => undefined,
-  searchNotes: async (_query: string, scope: any) => { w.searchCalls++; return scope.mode === "vault" || scope.folders?.includes("外部") ? [{ path: "外部/另一篇文章.md", text: "另一位作者的观点", score: 0.9 }] : []; },
+  searchNotes: async (_query: string, scope: any) => { w.searchCalls++; return scope.mode === "vault" || scope.folders?.includes("外部") ? [{ path: "外部/另一篇文章.md", heading: "证据缺口", text: "段落".repeat(140) + "原作者的观点", score: 0.9 }] : []; },
   openSession: async (id: string, preferred: ChatView) => preferred.openSession(await sessions.get(id)),
   startConversation: async (preferred: ChatView) => {
     const session = newSession([plugin.documentReference(file(activePath))]); await sessions.save(session); await preferred.openSession(session);
@@ -80,8 +81,10 @@ w.qa = { view, plugin, modelCalls, files, docs, errors, Notice };
 w.layout = () => {
   const field = host.querySelector("textarea")!.getBoundingClientRect(), send = host.querySelector(".cobrain-send")!.getBoundingClientRect();
   return { width: innerWidth, height: innerHeight, overflow: document.documentElement.scrollWidth > innerWidth,
+    readingHeight: host.querySelector(".cobrain-reading-area")!.clientHeight,
+    scopeFits: host.querySelector(".cobrain-scope")!.scrollWidth <= innerWidth,
     composerVisible: field.top >= 0 && field.bottom <= innerHeight && send.right <= innerWidth,
-    inputWidth: field.width, sendHeight: send.height, bodyButtons: [...host.querySelectorAll("button")].filter(el => getComputedStyle(el).display !== "none").map(el => el.getAttribute("aria-label") || el.textContent) };
+    inputWidth: field.width, sendHeight: send.height, bodyButtons: [...host.querySelectorAll("button")].filter(el => el.getClientRects().length > 0).map(el => el.getAttribute("aria-label") || el.textContent) };
 };
 w.runTests = async () => {
   const passed: string[] = [];
@@ -97,12 +100,22 @@ w.runTests = async () => {
   assert(w.searchCalls === 0 && modelCalls.length === 1, "Default conversation triggered retrieval");
   assert(modelCalls[0].messages.some((m: any) => m.content.includes("干预一个因素")), "Document missing from context");
   passed.push("document context without search");
-  click("更多操作"); click("手动查找其它资料");
+  const turn = host.querySelector<HTMLDetailsElement>(".cobrain-turn")!;
+  turn.open = true; await tick();
+  assert(turn.textContent?.includes("全文") && turn.querySelector("a")?.textContent === "阅读/因果推断", "Missing sent material");
+  turn.open = false;
+  passed.push("answer shows sent material and range");
+  click("查找资料");
   const searchField = document.querySelector<HTMLInputElement>('input[type="search"]')!;
   searchField.value = "原作者";
   document.querySelector<HTMLInputElement>('input[aria-label="要搜索的目录，逗号分隔"]')!.value = "外部";
   click("搜索"); await until(() => !!document.querySelector(".cobrain-search-result"), "manual search");
   assert((view as any).session.materials.length === 1 && modelCalls.length === 1, "Search results were auto-injected");
+  assert(document.querySelector(".cobrain-search-result mark")?.textContent === "原作者" && document.querySelector(".cobrain-search-heading")?.textContent === "证据缺口", "Missing centered match");
+  const previewDetails = document.querySelector<HTMLDetailsElement>(".cobrain-search-item details")!;
+  previewDetails.open = true;
+  assert(previewDetails.textContent?.includes("外部/另一篇文章.md"), "Missing preview path");
+  passed.push("search preview shows heading, match and path");
   const selected = document.querySelector<HTMLInputElement>('.cobrain-search-result input[type="checkbox"]')!;
   selected.checked = true; selected.dispatchEvent(new Event("change")); click("添加所选文档（1）");
   assert((view as any).session.materials.length === 2 && modelCalls.length === 1, "Explicit selection failed");
@@ -137,6 +150,21 @@ w.runTests = async () => {
   passed.push("partial message and retry survive reopening");
   passed.push("stop, preserve partial reply and draft, isolate late results");
   responseMode = "immediate";
+  const excerpt = "这里是原来的选文。";
+  const trace = newSession([{ kind: "selection", id: "sel", path: activePath, origin: "external", text: excerpt }]);
+  trace.history = [{ role: "assistant", content: "讨论选文", materials: [
+    { kind: "selection", path: activePath, ranges: "全文", origin: "external", version: fnv1a64(excerpt) },
+    { kind: "document", path: activePath, ranges: "字符 2–10", origin: "external", version: "changed" },
+  ] }];
+  await sessions.save(trace); await view.openSession(trace);
+  const traceTurn = host.querySelector<HTMLDetailsElement>(".cobrain-turn")!;
+  traceTurn.open = true; await tick();
+  assert(traceTurn.textContent?.includes(excerpt) && traceTurn.textContent?.includes("原文已修改"), "Material version not checked");
+  traceTurn.open = false; await tick(); trace.materials = []; view.refreshSessionHeader(); traceTurn.open = true; await tick();
+  assert(!traceTurn.textContent?.includes(excerpt) && traceTurn.textContent?.includes("快照已不在"), "Removed excerpt reused");
+  click("＋ 添加材料"); click("外部/另一篇文章"); await tick();
+  assert(trace.materials.length === 1 && trace.materials[0].path === "外部/另一篇文章.md", "Direct material picker failed");
+  passed.push("selection removal and document version change", "direct attachment without search");
   const long = newSession([plugin.documentReference(file(activePath))]); long.title = "长对话验证";
   long.history = Array.from({ length: 140 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `完整记录编号 ${i}\n` + "这是一段保留下来的讨论材料。".repeat(10) }));
   await sessions.save(long); await view.openSession(long);
@@ -166,7 +194,7 @@ w.runTests = async () => {
   await until(() => !(view as any).busy && long.history.length === expected, "save retry");
   assert(long.history.length === expected, "Save failure duplicated reply");
   passed.push("storage error does not duplicate reply");
-  click("更多操作"); click("整理为笔记");
+  host.querySelector<HTMLButtonElement>(".cobrain-bubble:last-child .cobrain-session-action")!.click();
   await until(() => !!document.querySelector(".cobrain-save-modal"), "summary preview");
   assert(document.querySelectorAll(".cobrain-save-modal input[type=checkbox]").length === 1, "Image option remains in save dialog");
   activePath = "外部/另一篇文章.md";
@@ -243,6 +271,7 @@ w.seedScreenshot = async () => {
   for (const el of document.querySelectorAll(".modal-container, .menu")) el.remove();
   responseMode = "immediate";
   const preview = { ...initial, id: "preview", history: initial.history.slice(0, 2), composer: "" };
+  preview.history[1] = { ...preview.history[1], materials: initial.history[3].materials };
   await sessions.save(preview); await view.openSession(preview); input("");
   document.getElementById("reader-focus")!.blur(); (document.activeElement as HTMLElement)?.blur();
   (view as any).scrollToBottom(); await tick();

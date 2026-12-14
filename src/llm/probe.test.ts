@@ -4,7 +4,7 @@ jest.mock("obsidian", () => ({
 
 import { requestUrl } from "obsidian";
 import { classifyModels, ensureCurrentOption } from "./modelClassifier";
-import { detectEmbeddingModels, listModels, testChat } from "./probe";
+import { detectEmbeddingModels, listModels, testChat, testEmbedding } from "./probe";
 
 // withTimeout 用 window.setTimeout；node 测试环境无 window，指到 globalThis 上。
 (globalThis as unknown as { window: typeof globalThis }).window = globalThis;
@@ -37,6 +37,12 @@ test("classifyModels 不把 whisper、tts、rerank 当聊天模型", () => {
 
 test("classifyModels 空输入返回空分组", () => {
   expect(classifyModels([])).toEqual({ chat: [], embed: [] });
+});
+
+test("Voyage 文本嵌入模型兼容代理前缀，避开同厂重排模型", () => {
+  const ids = ["voyage/voyage-4-large", "voyage-4-large", "voyageai/voyage-code-4"];
+  expect(classifyModels([...ids, "voyage/rerank-2.5", "voyage/voyage-rerank-2", "voyage/chat-model"]))
+    .toEqual({ embed: ids, chat: ["voyage/chat-model"] });
 });
 
 test("ensureCurrentOption 把当前值并入候选(不在则置顶,在则原样,空值不塞)", () => {
@@ -82,4 +88,35 @@ test("detectEmbeddingModels 只保留真实返回向量的嵌入模型并附带�
   }) as never);
   await expect(detectEmbeddingModels("https://x/v1", "k")).resolves.toEqual([{ id: "text-embedding-3-small", dim: 3 }]);
   mockRequestUrl.mockReset();
+});
+
+test("检测同时探测 Voyage 与 BGE，调用嵌入接口时保留完整模型 ID", async () => {
+  const ids = ["voyage/voyage-4-large", "BAAI/bge-m3"];
+  mockRequestUrl.mockReset();
+  mockRequestUrl.mockResolvedValueOnce({
+    status: 200, json: { data: [...ids, "voyage/rerank-2.5"].map(id => ({ id })) },
+  } as never);
+  mockRequestUrl.mockResolvedValue({ status: 200, json: { data: [{ embedding: [1, 2] }] } } as never);
+  try {
+    const result = await detectEmbeddingModels("https://example.test/v1/", "k");
+    expect(result).toEqual(ids.map(id => ({ id, dim: 2 })));
+    expect(mockRequestUrl).toHaveBeenCalledTimes(3);
+    for (const model of ids) {
+      expect(mockRequestUrl).toHaveBeenCalledWith(expect.objectContaining({
+        url: "https://example.test/v1/embeddings", method: "POST",
+        body: JSON.stringify({ model, input: ["测试"] }),
+      }));
+    }
+  } finally { mockRequestUrl.mockReset(); }
+});
+
+test("手填嵌入模型不依赖列表，区分请求错误和异常向量", async () => {
+  mockRequestUrl.mockReset();
+  mockRequestUrl.mockResolvedValueOnce({ status: 403, text: "model unavailable" } as never)
+    .mockResolvedValueOnce({ status: 200, json: { data: [{ embedding: [0, 0] }] } } as never);
+  const check = () => testEmbedding("https://example.test/v1/", "k", "custom-id");
+  await expect(check()).rejects.toThrow("HTTP 403 model unavailable");
+  await expect(check()).rejects.toThrow("全零向量");
+  expect(mockRequestUrl).toHaveBeenCalledTimes(2);
+  expect(mockRequestUrl).toHaveBeenCalledWith(expect.objectContaining({ url: "https://example.test/v1/embeddings" }));
 });

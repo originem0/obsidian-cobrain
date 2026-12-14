@@ -1,3 +1,4 @@
+import { fuse } from "./hybrid";
 import type { Embedder } from "./embedder";
 import { VectorStore, type QueryHit } from "./vectorStore";
 import type { CobrainSettings } from "../settings";
@@ -12,18 +13,37 @@ export class Retriever {
     private ready?: () => Promise<void>,
   ) {}
 
-  async retrieve(query: string, k = 8, scope?: RetrievalScope): Promise<QueryHit[]> {
-    if (!scope || !this.settings.indexEnabled) return [];
+  async retrieve(query: string, k = 8, scope?: RetrievalScope, options: {
+    active?: () => boolean;
+    current?: (path: string) => boolean;
+    warn?: (message: string) => void;
+  } = {}): Promise<QueryHit[]> {
+    if (!scope || !this.settings.indexEnabled || !query.trim() || k <= 0) return [];
     if (scope.mode === "folders" && !scope.folders?.length) return [];
     const config = indexConfig(this.settings);
-    const valid = () => config === indexConfig(this.settings);
-    const allowed = indexFilter(this.settings);
+    const valid = () => (options.active?.() ?? true) && config === indexConfig(this.settings);
+    const inIndex = indexFilter(this.settings);
+    const allowed = (path: string) => inIndex(path) && allowedRetrievalPath(path, scope) && (options.current?.(path) ?? true);
     if (this.ready) await this.ready();
     if (!valid()) return [];
-    const qv = await this.embedder.embedQuery(query, valid);
+    // 嵌入服务不可用时仍能查本地关键词。
+    let vector: number[] | undefined;
+    try { vector = await this.embedder.embedQuery(query, valid); }
+    catch {
+      if (!valid()) return [];
+      options.warn?.("嵌入请求失败，仅用关键词检索");
+    }
     if (!valid()) return [];
-    const hits = await this.store.query(qv, k, this.settings.retrievalMinScore,
-      path => allowed(path) && allowedRetrievalPath(path, scope));
-    return valid() ? hits : [];
+    const dimension = this.store.dimension();
+    if (vector && dimension && vector.length !== dimension) {
+      options.warn?.("嵌入维度与索引不符，仅用关键词检索，请在桌面核对模型");
+      vector = undefined;
+    }
+    const limit = Math.max(30, k);
+    const [keywords, vectors] = await Promise.all([
+      this.store.keywords(query, limit, allowed, valid),
+      vector ? this.store.query(vector, limit, this.settings.retrievalMinScore, allowed) : [],
+    ]);
+    return valid() ? fuse(keywords, vectors, k).filter(hit => allowed(hit.path)) : [];
   }
 }

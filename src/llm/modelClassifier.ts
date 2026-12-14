@@ -6,9 +6,11 @@ export interface ModelGroups {
 export function classifyModels(ids: string[]): ModelGroups {
   const groups: ModelGroups = { chat: [], embed: [] };
   for (const id of ids) {
-    const isEmbed =
-      /embed|bge|gte|m3e|jina|nomic|nv-?embed|text-embedding|(^|[^a-z0-9])e5([^a-z0-9]|$)/i.test(id) &&
-      !/rerank/i.test(id);
+    // 代理可能在模型名前加供应商路径，仅用模型名识别 Voyage，调用时保留完整 ID。
+    const model = id.slice(id.lastIndexOf("/") + 1);
+    const voyageText = /^voyage-(?:(?:code|finance|law|multilingual|large|lite)-)?\d/i.test(model);
+    const isEmbed = !/rerank/i.test(id) &&
+      (voyageText || /embed|bge|gte|m3e|jina|nomic|nv-?embed|text-embedding|(^|[^a-z0-9])e5([^a-z0-9]|$)/i.test(id));
     const isImage = /gpt-image|dall[- ]?e|flux|stable-?diffusion|sd-?xl|sd3|seedream|kontext|imagen|midjourney/i.test(id);
     const isDefinitelyNotChat = /whisper|tts|audio|rerank|moderation|embed/i.test(id);
 

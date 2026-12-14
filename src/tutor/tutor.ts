@@ -57,7 +57,7 @@ export class Tutor {
     const latest: ChatMsg = { role: "user", content: request };
     const budget = this.settings.contextBudgetTokens;
     const available = budget - historyTokens([system, latest]) - 400;
-    if (available < 1200) throw new Error("这条消息超过了当前对话输入预算。请分段提问，或在高级设置中调整预算。完整记录已保留。");
+    if (available < 1200) throw new Error("这条消息超过了当前对话输入预算。请分段提问，或在「对话」设置中调整预算。完整记录已保留。");
     const documents = opts.documents ?? [];
     const query = [...history.filter(m => m.role === "user").slice(-2).map(m => m.content), request].join("\n");
     const documentCost = documents.reduce((n, d) => n + estimateTokens(d.text) + 300, 0);
@@ -110,7 +110,7 @@ export class Tutor {
       ...history.slice(cutoff), ...materialMessage, latest,
     ];
     const inputTokens = historyTokens(messages);
-    if (inputTokens > budget) throw new Error("材料和消息超过了当前输入预算。请减少附加文档，或调整高级设置中的预算。完整记录已保留。");
+    if (inputTokens > budget) throw new Error("材料和消息超过了当前输入预算。请减少附加文档，或调整「对话」设置中的预算。完整记录已保留。");
     opts.onPrepared?.({ inputTokens, summarizedCount: cutoff, excerpted: materials.excerpted, materials: materials.used });
     opts.onStatus?.("思考中…");
     return { messages, sources: materials.sources };

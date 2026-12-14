@@ -1,4 +1,4 @@
-import { Component, ItemView, WorkspaceLeaf, MarkdownRenderer, Notice, Menu, Platform, setIcon } from "obsidian";
+import { Component, ItemView, WorkspaceLeaf, MarkdownRenderer, Notice, Menu, TFile, Platform, setIcon } from "obsidian";
 import type { ViewStateResult } from "obsidian";
 import type CobrainPlugin from "../main";
 import type { ChatSession, MaterialReference } from "../chat/session";
@@ -13,7 +13,7 @@ import { extractMermaid } from "../util/mermaid";
 import { makeCancellable, CancelledError } from "../util/cancellable";
 import { formatNote, saveNote, saveConversation } from "../noteWriter";
 import { type SaveOptions, askConfirm, askPrompt, askSaveOptions } from "./modals";
-import { SessionPicker, MaterialModal } from "./sessionModals";
+import { SessionPicker, MaterialModal, NotePicker } from "./sessionModals";
 import { RetrievalModal } from "./retrievalModal";
 
 export const VIEW_TYPE_COBRAIN_CHAT = "cobrain-chat";
@@ -70,7 +70,8 @@ export class ChatView extends ItemView {
     this.closed = false;
     const root = this.contentEl;
     root.empty(); root.addClass("cobrain-root");
-    const header = root.createDiv({ cls: "cobrain-header" });
+    const top = root.createDiv({ cls: "cobrain-top" });
+    const header = top.createDiv({ cls: "cobrain-header" });
     this.titleEl = header.createDiv({ cls: "cobrain-title", text: "副脑" });
     const history = this.iconButton(header, "history", "历史会话");
     history.onclick = () => new SessionPicker(this.app, this.plugin, id => this.ui(() => this.plugin.openSession(id, this))).open();
@@ -78,9 +79,11 @@ export class ChatView extends ItemView {
     fresh.onclick = () => this.ui(() => this.plugin.startConversation(this));
     const more = this.iconButton(header, "more-horizontal", "更多操作");
     more.onclick = event => this.showMenu(event);
-    const scope = root.createDiv({ cls: "cobrain-scope" });
+    const scope = top.createDiv({ cls: "cobrain-scope" });
     this.materialBtn = scope.createEl("button", { cls: "cobrain-scope-button", text: "选择讨论文档" });
     this.materialBtn.onclick = () => this.editMaterials();
+    scope.createEl("button", { text: "＋ 添加材料", cls: "cobrain-attach" }).onclick = () => this.addMaterials(false);
+    scope.createEl("button", { text: "查找资料", cls: "cobrain-find" }).onclick = () => this.addMaterials(true);
     const area = root.createDiv({ cls: "cobrain-reading-area" });
     this.messagesEl = area.createDiv({ cls: "cobrain-messages", attr: { role: "log", "aria-label": "对话记录" } });
     this.messagesEl.onscroll = () => {
@@ -156,11 +159,16 @@ export class ChatView extends ItemView {
     this.shownMaterials = materials.map(m => ({ ...m }));
     const first = materials[0];
     const name = first?.path.split("/").pop()?.replace(/\.md$/i, "");
-    const label = !first ? "未附加文档 · 仅聊天内容"
-      : `${first.kind === "selection" ? "选文" : "文档"} · ${name}${materials.length > 1 ? ` 等 ${materials.length} 项` : ""}`;
-    this.materialBtn.setText(label);
+    const label = first ? (first.kind === "selection" ? "选文 · " : "文档 · ") + name : "仅对话";
+    this.materialBtn.empty();
+    this.materialBtn.createSpan({ text: label });
+    if (materials.length > 1) this.materialBtn.createSpan({ text: materials.length + " 项" });
+    this.materialBtn.createSpan({ text: "▾", attr: { "aria-hidden": "true" } });
+    this.materialBtn.classList.toggle("has-materials", !!first);
+    this.inputEl.placeholder = first ? "围绕这些材料继续聊…" : "输入问题…";
+    this.messagesEl.querySelector(".cobrain-empty p")?.setText(first ? "可以解释一个概念，追问一段论证，或沿着一个问题往下想。" : "添加一篇文档，或直接开始对话。");
     this.materialBtn.title = `${materials.map(m => m.path).join("\n") || "添加文档，无需索引"}\n点击管理本会话范围`;
-    this.materialBtn.setAttribute("aria-label", `管理讨论范围，${label}`);
+    this.materialBtn.setAttribute("aria-label", `管理讨论范围，${label}，${materials.length} 项`);
   }
   async refreshStoredSession(): Promise<void> {
     if (this.closed || !this.session) return;
@@ -171,6 +179,22 @@ export class ChatView extends ItemView {
     if (this.inputEl.value !== this.session.composer) { this.inputEl.value = this.session.composer; this.autoGrow(); }
     await this.renderHistory();
     if (following) this.scrollToBottom(); else this.messagesEl.scrollTop = top;
+  }
+  private addMaterials(search: boolean): void {
+    const session = this.session;
+    if (!session || this.busy || this.closed) return;
+    const attach = (items: MaterialReference[]) => {
+      if (this.closed || this.busy || session !== this.session) { new Notice("会话已变化，未添加材料。"); return; }
+      const before = session.materials.length;
+      for (const item of items) if (!session.materials.some(m => m.id === item.id)) session.materials.push(item);
+      const added = session.materials.length - before;
+      if (!added) { new Notice("所选文档已在讨论范围中。"); return; }
+      this.refreshSessionHeader();
+      this.ui(() => this.plugin.persistSession(session));
+      new Notice("已添加 " + added + " 篇文档");
+    };
+    if (search) new RetrievalModal(this.app, this.plugin, attach).open();
+    else new NotePicker(this.app, file => attach([this.plugin.documentReference(file)])).open();
   }
   private editMaterials(): void {
     const session = this.session;
@@ -196,16 +220,17 @@ export class ChatView extends ItemView {
     const add = (title: string, icon: string, action: () => Promise<unknown>, disabled = false) => {
       menu.addItem(item => item.setTitle(title).setIcon(icon).setDisabled(disabled).onClick(() => this.ui(action)));
     };
+    if (this.titleEl.getClientRects().length === 0) {
+      menu.addItem(item => item.setTitle("历史会话").setIcon("history").onClick(() => {
+        new SessionPicker(this.app, this.plugin, id => this.ui(() => this.plugin.openSession(id, this))).open();
+      }));
+      add("新建对话", "plus", () => this.plugin.startConversation(this));
+      menu.addSeparator();
+    }
     add("整理为笔记", "file-plus", () => this.saveAsNote(), this.busy || !session.history.length);
     if (session.lastSavedNote) add("重新整理为笔记", "refresh-cw", () => this.saveAsNote(true), this.busy);
     add("导出完整会话", "download", () => this.exportConversation(), this.busy || !session.history.length);
     menu.addSeparator();
-    menu.addItem(item => item.setTitle("手动查找其它资料").setIcon("search").setDisabled(this.busy).onClick(() => {
-      new RetrievalModal(this.app, this.plugin, references => {
-        for (const ref of references) if (!session.materials.some(m => m.id === ref.id)) session.materials.push(ref);
-        this.refreshSessionHeader(); this.ui(() => this.plugin.persistSession(session));
-      }).open();
-    }));
     add("推敲观点", "scan-search", () => this.startResponse("critique"), this.busy || !session.history.length);
     add("生成概念图", "network", () => this.startResponse("concept"), this.busy || !session.history.length);
     menu.addSeparator();
@@ -238,7 +263,8 @@ export class ChatView extends ItemView {
     if (this.closed) return;
     this.sendBtn.setText(busy ? "停止" : "发送");
     this.sendBtn.setAttribute("aria-label", busy ? "停止当前回答" : "发送消息");
-    this.materialBtn.disabled = busy;
+    this.contentEl.classList.toggle("is-busy", busy);
+    this.contentEl.querySelectorAll<HTMLButtonElement>(".cobrain-scope button").forEach(b => { b.disabled = busy; });
     // 保留输入能力，手机键盘不会因禁用输入框反复收起，也可以在等待时起草下一问。
   }
   private scrollToBottom(): void {
@@ -256,16 +282,66 @@ export class ChatView extends ItemView {
     const component = new Component(); this.addChild(component); this.renderers.set(body, component);
     body.empty(); await MarkdownRenderer.render(this.app, text, body, "", component);
   }
+  private messageActions(el: HTMLElement, role: "user" | "assistant", text: () => string): void {
+    el.setAttribute("role", "group");
+    el.setAttribute("aria-label", role === "user" ? "我的提问" : "副脑回答");
+    const actions = el.createDiv({ cls: "cobrain-message-actions" });
+    const copy = actions.createEl("button", { cls: "cobrain-copy", text: "复制" });
+    copy.setAttribute("aria-label", role === "user" ? "复制这条提问" : "复制这条回答");
+    copy.onclick = () => this.ui(async () => { await navigator.clipboard.writeText(text()); new Notice("已复制"); });
+    if (role === "assistant") {
+      // 这两个操作针对整段会话，只在最近一条完整回答下展示。
+      const note = actions.createEl("button", { text: "整理笔记", cls: "cobrain-session-action" });
+      note.title = "将整段会话整理为笔记";
+      note.onclick = () => this.ui(() => this.saveAsNote());
+      const critique = actions.createEl("button", { text: "推敲观点", cls: "cobrain-session-action" });
+      critique.title = "推敲当前会话的观点";
+      critique.onclick = () => this.ui(() => this.startResponse("critique"));
+    }
+  }
+  private turnMaterials(el: HTMLElement, used: ChatRequest["used"]): void {
+    if (!used?.length || el.querySelector(".cobrain-turn")) return;
+    const turn = el.createEl("details", { cls: "cobrain-turn" });
+    el.querySelector(".cobrain-message-actions")?.before(turn);
+    turn.createEl("summary", { text: "本轮材料 · " + used.length + " 项" });
+    turn.ontoggle = () => {
+      if (!turn.open) return;
+      turn.querySelectorAll(".cobrain-turn-row, :scope > .cobrain-muted").forEach(row => row.remove());
+      turn.createDiv({ text: "本轮发送给模型的材料，具体引用请核对原文。", cls: "cobrain-muted" });
+      for (const ref of used) {
+        const row = turn.createDiv({ cls: "cobrain-turn-row" });
+        const link = row.createEl("a", { text: ref.path.replace(/\.md$/i, ""), href: "#" });
+        link.onclick = event => {
+          event.preventDefault();
+          if (!(this.app.vault.getAbstractFileByPath(ref.path) instanceof TFile)) { new Notice("原文已移动或删除。"); return; }
+          this.ui(() => this.app.workspace.openLinkText(ref.path, ""));
+        };
+        const selection = ref.kind === "selection";
+        const origin = new Map([["self", "我的笔记"], ["external", "外部材料"], ["generated", "AI 整理"]]).get(ref.origin) ?? "归属未确认";
+        const desc = row.createDiv({ cls: "cobrain-muted", text: [selection ? "选文" : "文档", ref.ranges, origin].join(" · ") });
+        desc.title = "材料版本 " + ref.version;
+        if (selection) {
+          const snapshot = this.session?.materials.find(m => m.kind === "selection" && m.path === ref.path && fnv1a64(m.text ?? "") === ref.version);
+          if (snapshot) row.createDiv({ cls: "cobrain-selection-preview", text: snapshot.text });
+          else row.createDiv({ cls: "cobrain-muted", text: "选文快照已不在会话中。" });
+        } else {
+          const reference: MaterialReference = { id: "document:" + ref.path, path: ref.path, kind: "document", origin: "unknown" };
+          void readMaterials(this.app, [reference]).then(([doc]) => {
+            if (fnv1a64(doc.text) !== ref.version) row.createDiv({ cls: "cobrain-muted", text: "原文已修改，链接打开当前版本。" });
+          }).catch(() => row.createDiv({ cls: "cobrain-muted", text: "原文已移动或无法读取。" }));
+        }
+      }
+    };
+  }
   private async bubble(role: "user" | "assistant", text: string, index?: number): Promise<HTMLElement> {
     const el = this.messagesEl.createDiv({ cls: `cobrain-bubble cobrain-bubble-${role}` });
     if (index !== undefined) el.dataset.historyIndex = String(index);
-    const who = el.createDiv({ cls: "cobrain-who" });
-    who.createSpan({ text: role === "user" ? "我" : "副脑" });
-    const copy = who.createEl("button", { cls: "cobrain-copy", text: "复制" });
-    copy.setAttribute("aria-label", `复制这条${role === "user" ? "提问" : "回答"}`);
-    copy.onclick = () => this.ui(async () => { await navigator.clipboard.writeText(text); new Notice("已复制"); });
     const body = el.createDiv({ cls: "cobrain-body" });
-    if (role === "assistant") await this.renderAssistant(body, text); else body.setText(text);
+    this.messageActions(el, role, () => text);
+    if (role === "assistant") {
+      if (index !== undefined) this.turnMaterials(el, this.session?.history[index]?.materials);
+      await this.renderAssistant(body, text);
+    } else body.setText(text);
     return el;
   }
   private async renderHistory(): Promise<void> {
@@ -280,7 +356,7 @@ export class ChatView extends ItemView {
       const empty = this.messagesEl.createDiv({ cls: "cobrain-empty" });
       empty.createDiv({ text: "从正在读的这一篇开始", cls: "cobrain-empty-title" });
       empty.createEl("p", { text: this.session.materials.length ? "文档已附加。可以解释一个概念，追问一段论证，或沿着一个问题往下想。" : "添加一篇文档，或直接开始对话。" });
-      if (this.plugin.chatConfigProblem()) empty.createEl("button", { text: "配置文本模型" }).onclick = () => this.plugin.openPluginSettings();
+      if (this.plugin.chatConfigProblem()) empty.createEl("button", { text: "配置对话模型" }).onclick = () => this.plugin.openPluginSettings();
     }
     for (let i = this.renderedFrom; i < this.session.history.length; i++) {
       if (gen !== this.generation || this.closed) return;
@@ -388,11 +464,8 @@ export class ChatView extends ItemView {
     const active = () => request.current() && (request.committed || sameHistory());
     let streamed = "", settled = false;
     const el = this.messagesEl.createDiv({ cls: "cobrain-bubble cobrain-bubble-assistant" });
-    const who = el.createDiv({ cls: "cobrain-who", text: "副脑" });
     const body = el.createDiv({ cls: "cobrain-body cobrain-stream", text: "思考中…" });
-    const copy = who.createEl("button", { text: "复制", cls: "cobrain-copy" });
-    copy.setAttribute("aria-label", "复制这条回答");
-    copy.onclick = () => this.ui(async () => { await navigator.clipboard.writeText(streamed); new Notice("已复制"); });
+    this.messageActions(el, "assistant", () => streamed);
     if (this.following) this.scrollToBottom();
     const finish = async (text: string) => {
       if (!active()) return;
@@ -445,6 +518,7 @@ export class ChatView extends ItemView {
       if (kind === "concept") session.lastMermaid = extractMermaid(result.text);
       await request.commit(result.text);
       el.dataset.historyIndex = String(session.history.length - 1);
+      this.turnMaterials(el, request.used);
       await finish(result.text);
     } catch (error) {
       settled = true;
@@ -465,6 +539,7 @@ export class ChatView extends ItemView {
         el.dataset.historyIndex = String(session.history.length - 1);
         if (!this.closed && this.session === session) {
           body.removeClass("cobrain-stream");
+          this.turnMaterials(el, request.used);
           await this.renderAssistant(body, streamed);
         }
       } else el.remove();

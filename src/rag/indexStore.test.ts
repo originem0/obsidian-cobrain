@@ -49,6 +49,8 @@ test("增量写入绑定端点、模型和维度，部分损坏时不接受半�
   const desktop = new IndexStore(app, manifest, staged, false);
   await desktop.saveFile("a.md", staged, expected, () => true);
   const store = new VectorStore(), disk = new IndexStore(app, manifest, store, true);
+  expect(await disk.summary()).toEqual({ files: 1, dimension: 2, legacy: false });
+  expect(store.entryCount()).toBe(0);
   expect(await disk.load({ expected })).toBe("a");
   expect(store.entryCount()).toBe(1);
   await disk.load({ expected: { ...expected, endpoint: "c" } });

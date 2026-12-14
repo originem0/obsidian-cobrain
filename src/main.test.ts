@@ -5,16 +5,17 @@ jest.mock("obsidian", () => ({
     loadData = jest.fn(async () => ({})); saveData = jest.fn(async () => undefined);
     addSettingTab = jest.fn(); registerView = jest.fn(); registerEvent = jest.fn(); addRibbonIcon = jest.fn(); addCommand = jest.fn();
   },
-  PluginSettingTab: class {}, Setting: class {}, Notice: class {}, TFile: class {}, TFolder: class {},
+  requestUrl: jest.fn(), PluginSettingTab: class {}, Setting: class {}, Notice: class {}, TFile: class {}, TFolder: class {},
   Component: class {}, Modal: class {}, FuzzySuggestModal: class {}, Menu: class {},
   ItemView: class { constructor(public leaf: any) {} }, WorkspaceLeaf: class {}, MarkdownRenderer: {},
   Platform: { isMobile: false }, debounce: (fn: any) => Object.assign(fn, { cancel: jest.fn() }),
   normalizePath: (p: string) => p.replace(/\\/g, "/"), requireApiVersion: jest.fn(() => false),
 }), { virtual: true });
-import { App, TFile, Platform, requireApiVersion } from "obsidian";
+import { App, TFile, Platform, requireApiVersion, requestUrl } from "obsidian";
 import CobrainPlugin from "./main";
 import { ChatView } from "./ui/chatView";
 import { IndexStore } from "./rag/indexStore";
+import { fnv1a64 } from "./util/hash";
 
 (globalThis as any).window = globalThis;
 async function fixture(data: unknown = {}, deviceStorage = new Map<string, unknown>()) {
@@ -178,19 +179,20 @@ test("切换面板不写共享设置，外部设置原地更新，保存只合�
   await plugin.saveSettings();
   expect((plugin.saveData as jest.Mock).mock.calls[0][0].settings).toMatchObject({ llmModel: "latest", noteTags: "local" });
 });
-test("启用宿主密钥库后共享配置不再包含两类密钥，迁移备份可单独清除", async () => {
+test("启用宿主密钥库后共享配置不再包含三类密钥，迁移备份可单独清除", async () => {
   (requireApiVersion as jest.Mock).mockReturnValue(true);
   try {
-    const { plugin, app } = await fixture({ settings: { llmKey: "test-chat", embedKey: "test-embed" }, sessionsMigrated: true, chatDrafts: { 1: {} } });
+    const { plugin, app } = await fixture({ settings: { llmKey: "test-chat", embedKey: "test-embed", rerankKey: "test-rank" }, sessionsMigrated: true, chatDrafts: { 1: {} } });
     const keys = new Map();
     app.secretStorage = { getSecret: (k: string) => keys.get(k), setSecret: (k: string, v: string) => keys.set(k, v) };
     plugin.settings.useSecretStorage = true; await plugin.saveSettings();
     const data = (plugin.saveData as jest.Mock).mock.calls.at(-1)[0];
-    expect(data.settings).toMatchObject({ llmKey: "", embedKey: "", useSecretStorage: true });
+    expect(data.settings).toMatchObject({ llmKey: "", embedKey: "", rerankKey: "", useSecretStorage: true });
     (plugin.loadData as jest.Mock).mockResolvedValue(data);
     await plugin.clearMigrationBackup();
     expect((plugin.saveData as jest.Mock).mock.calls.at(-1)[0]).not.toHaveProperty("chatDrafts");
     expect(plugin.settings.llmKey).toBe("test-chat");
+    expect(plugin.settings.rerankKey).toBe("test-rank");
   } finally { (requireApiVersion as jest.Mock).mockReturnValue(false); }
 });
 test("切到 PDF 不附加旧 Markdown，重复重建只执行一次", async () => {
@@ -216,4 +218,90 @@ test("导出文件移出会话目录后撤销授权，懒加载前也清除磁�
   await plugin.indexScopeChanged();
   expect(plugin.store.entryCount()).toBe(0);
   expect(containsText()).toBe(false);
+});
+
+async function searchFixture(count = 3) {
+  const env = await fixture({ sessionsMigrated: true, settings: {
+    indexEnabled: true, indexIncludeFolders: ".", embedBaseUrl: "https://embed.test/v1",
+    embedKey: "embed", embedModel: "voyage/voyage-4-large", rerankBaseUrl: "https://rank.test/v1/",
+    rerankKey: "rank", rerankModel: "voyage/rerank-2.5",
+  } });
+  const { plugin, app } = env;
+  const files = new Map<string, TFile>();
+  for (let i = 0; i < count; i++) {
+    const path = (i === 0 ? "外部" : "自己") + "/" + i + ".md";
+    files.set(path, Object.assign(new TFile(), { path, stat: { mtime: 1 } }));
+    plugin.store.setFile(path, 1, [{ text: "正文" + i, vector: [1, 0], heading: "标题" }]);
+    plugin.store.setHash(path, "hash" + i);
+  }
+  app.vault.getAbstractFileByPath = (path: string) => files.get(path);
+  jest.spyOn(plugin, "whenIndexReady").mockResolvedValue();
+  const embed = jest.spyOn(plugin.embedder, "embedQuery").mockResolvedValue([1, 0]);
+  const rank = (requestUrl as jest.Mock).mockReset();
+  return { plugin, rank, embed, files };
+}
+test("重排默认关闭，开启时只提交指定目录内仍有效的 30 个片段，返回前 8 篇", async () => {
+  const { plugin, files, rank } = await searchFixture(40);
+  const scope = { mode: "folders" as const, folders: ["自己"] };
+  files.get("自己/1.md")!.stat.mtime++;
+  expect(await plugin.searchNotes("问题", scope)).toHaveLength(8);
+  expect(rank).not.toHaveBeenCalled();
+  plugin.settings.rerankEnabled = true;
+  rank.mockResolvedValue({ status: 200, json: { results: Array.from({ length: 30 }, (_, index) => ({ index, relevance_score: index })) } });
+  const hits = await plugin.searchNotes("问题", scope);
+  expect(rank).toHaveBeenCalledTimes(1);
+  const req = rank.mock.calls[0][0];
+  expect(req.url).toBe("https://rank.test/v1/rerank");
+  expect(req.headers.Authorization).toBe("Bearer rank");
+  expect(JSON.parse(req.body)).toEqual({ model: "voyage/rerank-2.5", query: "问题",
+    documents: Array.from({ length: 30 }, (_, i) => "正文" + (i + 2)) });
+  expect(hits.map(hit => hit.text)).toEqual(Array.from({ length: 8 }, (_, i) => "正文" + (31 - i)));
+});
+test.each(["close", "disable", "url", "unload"])("嵌入在途时中止，不得发起重排 %s", async reason => {
+  const { plugin, embed, rank } = await searchFixture();
+  plugin.settings.rerankEnabled = true;
+  let active = true;
+  embed.mockImplementation(async () => {
+    if (reason === "disable") plugin.settings.rerankEnabled = false;
+    if (reason === "url") plugin.settings.rerankBaseUrl = "other";
+    if (reason === "unload") plugin.onunload();
+    if (reason === "close") active = false;
+    return [1, 0];
+  });
+  expect(await plugin.searchNotes("问题", { mode: "vault" }, () => active)).toEqual([]);
+  expect(rank).not.toHaveBeenCalled();
+});
+test("重排失败或返回重复索引时保留原顺序并告知用户", async () => {
+  const { plugin, rank } = await searchFixture();
+  plugin.settings.rerankEnabled = true;
+  const report = jest.fn();
+  rank.mockResolvedValueOnce({ status: 429 }).mockResolvedValueOnce({ status: 200,
+    json: { results: Array(3).fill({ index: 0, relevance_score: 1 }) } });
+  for (const msg of ["429", "格式异常"]) {
+    const hits = await plugin.searchNotes("问题", { mode: "vault" }, () => true, report);
+    expect(hits.map(hit => hit.text)).toEqual(["正文0", "正文1", "正文2"]);
+    expect(report).toHaveBeenLastCalledWith(expect.stringContaining(msg));
+  }
+});
+test("重排进行中发生变更，不展示过期分片或越界结果", async () => {
+  const { plugin, rank } = await searchFixture();
+  plugin.settings.rerankEnabled = true;
+  rank.mockImplementation(async () => {
+    plugin.store.removeFile("自己/1.md");
+    return { status: 200, json: { data: [0, 1, 2].map(index => ({ index, relevance_score: index })) } };
+  });
+  expect((await plugin.searchNotes("问题", { mode: "vault" })).map(hit => hit.text)).toEqual(["正文2", "正文0"]);
+});
+
+test("移动端只向重排服务发送已与本地原文核对的分片", async () => {
+  (Platform as any).isMobile = true;
+  const { plugin, rank } = await searchFixture();
+  plugin.settings.rerankEnabled = true;
+  plugin.store.setHash("自己/1.md", fnv1a64("正文1"));
+  plugin.store.setHash("自己/2.md", fnv1a64("正文2"));
+  plugin.app.vault.cachedRead = async file => file.path.startsWith("外部") ? "已删除旧内容" : "正文" + file.path[3];
+  rank.mockResolvedValue({ status: 200, json: { data: [0, 1].map(index => ({ index, relevance_score: index })) } });
+  const hits = await plugin.searchNotes("问题", { mode: "vault" });
+  expect(JSON.parse(rank.mock.calls[0][0].body).documents).toEqual(["正文1", "正文2"]);
+  expect(hits.map(hit => hit.text)).toEqual(["正文2", "正文1"]);
 });

@@ -1,3 +1,4 @@
+import { keywordSearch } from "./hybrid";
 import { quantizeToBytes, dotQuantized, int8ToBase64, int8FromBase64 } from "../util/quantize";
 
 export interface Entry { path: string; chunkIdx: number; text: string; heading: string; q: Int8Array; scale: number; }
@@ -72,6 +73,17 @@ export class VectorStore {
 
   setHash(path: string, hash: string): void {
     this.hashes[path] = hash;
+  }
+
+  // 两路搜索异步完成，先返回的片段可能已经被后来的分片替换。
+  contains(hit: QueryHit): boolean {
+    return this.files.get(hit.path)?.some(entry => entry.text === hit.text && entry.heading === hit.heading) ?? false;
+  }
+
+  async keywords(query: string, k: number, allowed: (path: string) => boolean, valid: () => boolean): Promise<QueryHit[]> {
+    const snapshot = new Map(this.files);
+    const hits = await keywordSearch(query, snapshot, k, allowed, valid);
+    return hits.filter(hit => this.files.get(hit.path) === snapshot.get(hit.path) && allowed(hit.path));
   }
 
   async query(vector: number[], k: number, minScore = -Infinity, allowed?: (path: string) => boolean): Promise<QueryHit[]> {

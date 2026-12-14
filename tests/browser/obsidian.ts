@@ -106,7 +106,11 @@ export const setIcon = (el: HTMLElement, icon: string) => {
   el.textContent = paths[icon] ?? "·";
 };
 export const normalizePath = (path: string) => path.replace(/\\/g, "/");
-export const requestUrl = () => { throw new Error("Unexpected network request"); };
+export const requestUrl = async (request: any) => {
+  const mock = (window as any).mockEndpoint;
+  if (!mock) throw new Error("Unexpected network request");
+  return mock(request);
+};
 export class Notice {
   static messages: string[] = [];
   constructor(text: string) { Notice.messages.push(text); }
@@ -119,9 +123,29 @@ export class Modal {
     this.containerEl = document.createElement("div"); this.containerEl.className = "modal-container";
     this.contentEl = create(this.containerEl, "div", { cls: "modal", attr: { role: "dialog" } });
   }
+  setTitle(text: string) { create(this.contentEl, "h3", { text }); return this; }
   open() { document.body.appendChild(this.containerEl); (this as any).onOpen?.(); }
   close() { this.onClose(); this.containerEl.remove(); }
   onClose() {}
+}
+export class AbstractInputSuggest<T> {
+  private list?: HTMLElement;
+  constructor(public app: any, field: HTMLInputElement) {
+    const draw = () => {
+      this.close();
+      const values: T[] = (this as any).getSuggestions(field.value);
+      if (!values.length) return;
+      this.list = create(document.body, "div", { cls: "suggestions" });
+      for (const value of values) {
+        const button = create(this.list, "button", { cls: "suggestion-item" });
+        (this as any).renderSuggestion(value, button);
+        button.onclick = () => (this as any).selectSuggestion(value);
+      }
+    };
+    field.addEventListener("focus", draw);
+    field.addEventListener("input", draw);
+  }
+  close() { this.list?.remove(); }
 }
 export class FuzzySuggestModal<T> extends Modal {
   placeholder = "";

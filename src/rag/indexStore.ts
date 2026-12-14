@@ -44,6 +44,12 @@ export class IndexStore {
         && Number.isSafeInteger(meta.dimension) && meta.dimension > 0) return meta;
     } catch { /* 不使用无法确认来源的分片 */ }
   }
+  // 只统计磁盘分片，避免打开设置触发整库加载或过期分片清理。
+  async summary(): Promise<{ files: number; dimension?: number; legacy: boolean }> {
+    const entries = await this.adapter.exists(this.dir()) ? (await this.adapter.list(this.dir())).files : [];
+    const files = entries.filter(p => p.endsWith(".json") && p !== this.metaPath()).length;
+    return { files, dimension: (await this.metadata())?.dimension, legacy: await this.adapter.exists(this.legacyPath()) };
+  }
   async changed(): Promise<boolean> {
     // 同步可能先送来元数据。版本变更立即刷新，损坏或迟到的分片限频重读。
     return (await this.metadata())?.revision !== this.seenRevision || (this.skipped > 0 && Date.now() >= this.retryAfter);

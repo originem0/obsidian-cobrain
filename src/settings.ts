@@ -1,11 +1,10 @@
-import { App, PluginSettingTab, Setting, Notice, DropdownComponent, Platform } from "obsidian";
-import { classifyModels, detectEmbeddingModels, listModels, testChat } from "./llm/probe";
-import { ensureCurrentOption } from "./llm/modelClassifier";
+import type { RerankSettings } from "./rag/rerank";
+import { App, Modal, PluginSettingTab, Setting, Notice, Platform } from "obsidian";
+import { editEndpoint, endpoints, type EndpointKind, type Verification } from "./ui/endpointEditor";
 import type CobrainPlugin from "./main";
-import type { TextComponent } from "obsidian";
 import { fnv1a } from "./util/hash";
 
-export interface CobrainSettings {
+export interface CobrainSettings extends RerankSettings {
   llmBaseUrl: string;
   llmKey: string;
   llmModel: string;
@@ -65,6 +64,10 @@ export const DEFAULT_SETTINGS: CobrainSettings = {
   embedBaseUrl: "",
   embedKey: "",
   embedModel: "",
+  rerankEnabled: false,
+  rerankBaseUrl: "",
+  rerankKey: "",
+  rerankModel: "",
   noteFolder: "cobrain-note",
   useSecretStorage: false,
   indexConversations: false,
@@ -110,55 +113,59 @@ export function normalizeSettingsData(data: unknown): { settings: CobrainSetting
   return { settings, legacyIndex };
 }
 
-// 只允许把值为 string 的设置键传给文本/文本域助手，避免把 boolean 键喂进去
-type StringKeys = { [K in keyof CobrainSettings]: CobrainSettings[K] extends string ? K : never }[keyof CobrainSettings];
-type EndpointKind = "chat" | "embed";
-type EndpointStatus = { state: "untested" | "ok" | "fail"; text?: string };
-// 各端点对应的 model 设置键,供就地刷新下拉时回查当前值
-const MODEL_KEY: Record<EndpointKind, StringKeys> = { chat: "llmModel", embed: "embedModel" };
-
 export class CobrainSettingTab extends PluginSettingTab {
-  private detected: { chat: string[]; embed: { id: string; dim: number }[] } = {
-    chat: [],
-    embed: [],
-  };
-  private status: Record<EndpointKind, EndpointStatus> = {
-    chat: { state: "untested" },
-    embed: { state: "untested" },
-  };
-  // 状态灯 / 模型下拉的元素引用,用于改 URL/Key 后就地刷新而不整页重绘(整页重绘会让输入框失焦)
-  private statusEls: Partial<Record<EndpointKind, HTMLElement>> = {};
-  private modelDropdowns: Partial<Record<EndpointKind, DropdownComponent>> = {};
-  private modelInputs: Partial<Record<EndpointKind, TextComponent>> = {};
+  private verified: Partial<Record<EndpointKind, { signature: string; result: Verification }>> = {};
 
   constructor(app: App, private plugin: CobrainPlugin) { super(app, plugin); }
 
   display(): void { this.renderSettings(); }
   private renderSettings(): void {
-    const { containerEl } = this;
-    containerEl.empty();
-    containerEl.addClass("cobrain-settings");
-    // 设置宿主/主题可能裁切内容或采用 flex；明确让本页滚动，折叠区按自然高度排列。
-
-    this.renderEndpointSection(containerEl, {
-      title: "文本 LLM（对话）",
-      kind: "chat",
-      urlKey: "llmBaseUrl",
-      keyKey: "llmKey",
-      modelKey: "llmModel",
-    });
-    const retrieval = this.collapsible(containerEl, "可选资料检索", false).body;
-    this.renderEndpointSection(retrieval, {
-      title: "嵌入 API（手动检索时使用）",
-      kind: "embed",
-      urlKey: "embedBaseUrl",
-      keyKey: "embedKey",
-      modelKey: "embedModel",
-    });
-
-    const advanced = this.collapsible(containerEl, "高级设置", false).body;
+    const root = this.containerEl, s = this.plugin.settings;
+    const top = root.scrollTop;
+    const expanded = Array.from(root.querySelectorAll("details"), item => item.open);
+    root.empty(); root.addClass("cobrain-settings");
+    const group = (title: string, summary: string, open = false) => {
+      const panel = root.createEl("details", { cls: "cobrain-settings-section" });
+      panel.open = expanded.shift() ?? open;
+      const header = panel.createEl("summary");
+      header.createSpan({ text: title });
+      const status = header.createSpan({ text: summary, cls: "cobrain-group-status" });
+      return { body: panel.createDiv({ cls: "cobrain-settings-section-body" }), status };
+    };
+    const chat = group("对话", s.llmModel || "未配置", true);
+    this.endpoint(chat.body, "chat");
+    this.renderConversationSection(chat.body);
+    const retrieval = group("资料检索", "");
+    let count = "";
+    const refresh = () => retrieval.status.setText([s.indexEnabled ? s.embedModel || "未配置" : "未启用",
+      count, s.rerankEnabled ? "重排开启" : "重排关闭"].filter(Boolean).join(" · "));
+    refresh();
+    let revision = 0;
+    const recount = () => {
+      const ticket = ++revision;
+      void this.plugin.indexSummary().then(summary => {
+        if (ticket !== revision) return;
+        count = (summary.files ? "本地索引 " + summary.files + " 篇" : "暂无分片") + (summary.legacy ? "，含旧索引" : "");
+        refresh();
+      }).catch(() => { if (ticket === revision) { count = "索引数量未知"; refresh(); } });
+    };
+    recount();
+    this.renderIndexSection(retrieval.body, refresh, recount);
+    const notes = group("笔记与提示词", s.noteFolder || "库根目录");
+    this.renderNoteSection(notes.body, notes.status);
+    this.renderConceptMapSection(notes.body);
+    this.renderPromptSection(notes.body);
+    const privacy = group("数据与隐私", s.useSecretStorage ? "密钥库" : "明文密钥").body;
+    new Setting(privacy).setName("会话管理").setDesc("打开历史会话，在对话的更多菜单中导出或删除。")
+      .addButton(b => b.setButtonText("历史会话").onClick(async () => {
+        const { SessionPicker } = await import("./ui/sessionModals");
+        new SessionPicker(this.app, this.plugin, id => {
+          void this.plugin.openSession(id).catch(e => this.plugin.reportError(e));
+        }).open();
+      }));
+    new Setting(privacy).setName("数据存储").setDesc("插件目录内的 sessions 保存会话和草稿，index 保存笔记原文分片和向量。同步插件目录也会同步这些数据。");
     if (this.plugin.supportsSecrets) {
-      new Setting(advanced).setName("使用 Obsidian 密钥库").setDesc("开启后从共享配置移除明文密钥。关闭会将当前密钥写回插件配置。")
+      new Setting(privacy).setName("使用 Obsidian 密钥库").setDesc("开启后从共享配置移除明文密钥。关闭会将当前密钥写回插件配置。")
         .addToggle(toggle => toggle.setValue(this.plugin.settings.useSecretStorage).onChange(async enabled => {
           this.plugin.settings.useSecretStorage = enabled;
           try { await this.plugin.saveSettings(); this.renderSettings(); }
@@ -166,178 +173,40 @@ export class CobrainSettingTab extends PluginSettingTab {
         }));
     }
     if (this.plugin.hasLegacyDrafts) {
-      new Setting(advanced).setName("旧版草稿迁移备份").setDesc("清除备份不会删除已经迁移的会话。")
+      new Setting(privacy).setName("旧版草稿迁移备份").setDesc("清除备份不会删除已经迁移的会话。")
         .addButton(b => b.setButtonText("清除旧备份").onClick(async () => {
           const { askConfirm } = await import("./ui/modals");
           if (!await askConfirm(this.app, "清除旧版草稿备份", "删除后无法从插件配置恢复旧版草稿。", "清除")) return;
           try { await this.plugin.clearMigrationBackup(); this.renderSettings(); } catch (e) { this.plugin.reportError(e); }
         }));
     }
-    this.renderConversationSection(advanced);
-    this.renderConceptMapSection(advanced);
-    this.renderIndexSection(advanced);
-    this.renderNoteSection(containerEl);
-    this.renderPromptSection(containerEl);
+    root.scrollTop = top;
   }
 
-  private renderEndpointSection(
-    container: HTMLElement,
-    opts: { title: string; kind: EndpointKind; urlKey: StringKeys; keyKey: StringKeys; modelKey: StringKeys },
-  ): void {
-    const s = this.plugin.settings;
-    const { body, status } = this.collapsible(container, opts.title, opts.kind === "chat");
-    this.statusEls[opts.kind] = status;
-    this.paintStatus(status, this.status[opts.kind]);
-
-    if (opts.kind === "embed") {
-      body.createEl("p", {
-        text: "隐私提示：建立索引会把你的笔记全文分块发送到这个嵌入端点。请显式配置你信任的端点。",
-        cls: "cobrain-endpoint-warning",
-      });
-    }
-
-    if (opts.kind !== "chat") {
-      // 多数用户文本和嵌入端点相同：一键复用文本端点的 URL/Key，砍掉重复粘贴（模型仍需单独检测选择）
-      new Setting(body)
-        .setName("复用文本端点")
-        .setDesc("复制文本 LLM 的 Base URL 和 API Key；嵌入模型可手填或检测后选择")
-        .addButton(b =>
-          b.setButtonText("复制过来").onClick(() => {
-            if (!s.llmBaseUrl && !s.llmKey) {
-              new Notice("文本 LLM 端点还没配置");
-              return;
-            }
-            s[opts.urlKey] = s.llmBaseUrl;
-            s[opts.keyKey] = s.llmKey;
-            this.status[opts.kind] = { state: "untested" };
-            // 端点已换，旧检测列表作废
-            if (opts.kind === "embed") this.detected.embed = [];
-            this.plugin.saveSettingsDebounced();
-            new Notice("已复制文本端点的 URL 和 Key");
-            this.renderSettings(); // 整页重绘刷新输入框显示值（显式按钮操作，失焦可接受）
-          }),
-        );
-    }
-
-    this.text(body, "Base URL", "OpenAI 兼容端点", opts.urlKey, "", opts.kind);
-    this.secretText(body, "API Key", s.useSecretStorage ? "密钥由 Obsidian 密钥库管理。请在每台设备确认可用性。" : "明文保存在库内插件数据中；同步插件目录时也会同步密钥", opts.keyKey, "sk-...", opts.kind);
-
-    const probeKey = () => JSON.stringify([s[opts.urlKey], s[opts.keyKey], s[opts.modelKey]]);
-    const detectedOptions = this.modelOptions(opts.kind, s[opts.modelKey]);
-    new Setting(body)
-      .setName("Model")
-      .setDesc(this.modelDesc(opts.kind, detectedOptions.length))
-      .addText(t => {
-        this.modelInputs[opts.kind] = t;
-        t.setPlaceholder("手填模型名称").setValue(s[opts.modelKey]);
-        t.inputEl.name = `cobrain-${opts.kind}-model`;
-        t.inputEl.setAttribute("aria-label", `${opts.kind === "chat" ? "文本" : "嵌入"}模型名称`);
-        if (opts.kind === "embed") {
-          // 更换嵌入模型会清索引，只在完成编辑时提交，避免每敲一个字就重置。
-          t.inputEl.disabled = Platform.isMobile;
-          t.inputEl.addEventListener("change", () => {
-            void this.changeModel(opts.kind, t.inputEl.value).catch(e => this.plugin.reportError(e));
-          });
-        } else {
-          t.onChange(value => { void this.changeModel(opts.kind, value).catch(e => this.plugin.reportError(e)); });
-        }
-      })
-      .addButton(b =>
-        b.setButtonText("检测").onClick(async () => {
-          if (!s[opts.urlKey] || !s[opts.keyKey]) {
-            new Notice("请先填 Base URL 和 API Key");
-            return;
-          }
-          const key = probeKey();
-          const oldText = b.buttonEl.textContent || "检测";
-          b.setButtonText("检测中…").setDisabled(true);
-          const notice = new Notice(opts.kind === "embed" ? "正在逐个测试嵌入模型…" : "正在拉取模型列表…", 0);
-          try {
-            if (opts.kind === "embed") {
-              const models = await detectEmbeddingModels(s[opts.urlKey], s[opts.keyKey], () => key === probeKey());
-              if (key !== probeKey()) return;
-              this.detected.embed = models;
-              this.status.embed = this.detected.embed.length
-                ? { state: "ok", text: `已连通 · ${this.detected.embed.length} 个` }
-                : { state: "fail", text: "没有可用嵌入模型" };
-              new Notice(this.detected.embed.length ? `检测到 ${this.detected.embed.length} 个可用嵌入模型` : "没检测到可用的嵌入模型");
-            } else {
-              const ids = await listModels(s[opts.urlKey], s[opts.keyKey]);
-              if (key !== probeKey()) return;
-              if (!ids.length) throw new Error("模型列表为空");
-              const groups = classifyModels(ids);
-              const picked = groups[opts.kind];
-              this.detected[opts.kind] = picked.length ? picked : ids;
-              this.status[opts.kind] = { state: "untested", text: `已列出 ${this.detected[opts.kind].length} 个，未测试` };
-              new Notice(
-                picked.length
-                  ? `已列出 ${picked.length} 个候选模型`
-                  : "未识别出该类模型，已列出全部模型供手选",
-              );
-            }
-            this.refreshModelDropdown(opts.kind);
-          } catch (e) {
-            if (key !== probeKey()) return;
-            this.status[opts.kind] = { state: "fail", text: "检测失败" };
-            const msg = e instanceof Error ? e.message : String(e);
-            new Notice("检测失败：" + msg);
-          } finally {
-            notice.hide();
-            b.setButtonText(oldText).setDisabled(false);
-            this.paintStatus(this.statusEls[opts.kind]!, this.status[opts.kind]);
-          }
-        }),
-      )
-      .addDropdown(d => {
-        this.modelDropdowns[opts.kind] = d;
-        d.addOption("", "从检测结果选择…");
-        for (const item of detectedOptions) d.addOption(item.value, item.label);
-        d.setValue(s[opts.modelKey]).onChange(v => {
-          if (v) void this.changeModel(opts.kind, v).catch(e => this.plugin.reportError(e));
+  private endpoint(parent: HTMLElement, kind: EndpointKind): void {
+    const [name, url, key, model] = endpoints[kind], s = this.plugin.settings;
+    const signature = () => fnv1a(JSON.stringify([s[url], s[key], s[model]]));
+    const saved = this.verified[kind];
+    const checked = saved?.signature === signature() ? saved.result : undefined;
+    const status = !s[url] && !s[key] && !s[model] ? "未配置" : !s[url] || !s[key] || !s[model] ? "未配置完整" : !checked ? "未测试" : checked.ok ? checked.message : "测试失败";
+    const row = new Setting(parent).setName(name).setDesc([s[model], status].filter(Boolean).join(" · "));
+    if (checked) row.descEl.addClass(checked.ok ? "is-ok" : "is-fail");
+    row.addButton(button => {
+      button.buttonEl.setAttribute("aria-label", "配置" + name);
+      button.setButtonText(s[model] ? "编辑" : "配置").onClick(() => {
+        editEndpoint(this.plugin, kind, checked, result => {
+          this.verified[kind] = result ? { signature: signature(), result } : undefined;
+          this.renderSettings();
         });
       });
-
-    if (opts.kind === "chat") {
-      new Setting(body)
-        .setName("可用性")
-        .setDesc("发送一次极短消息，验证该模型是否真能调用")
-        .addButton(b =>
-          b.setButtonText("测试").onClick(async () => {
-            if (!s[opts.urlKey] || !s[opts.keyKey] || !s[opts.modelKey]) {
-              new Notice("请先填 Base URL、API Key 和 Model");
-              return;
-            }
-            const key = probeKey();
-            const oldText = b.buttonEl.textContent || "测试";
-            b.setButtonText("测试中…").setDisabled(true);
-            try {
-              const r = await testChat(s[opts.urlKey], s[opts.keyKey], s[opts.modelKey]);
-              if (key !== probeKey()) return;
-              this.status.chat = r.ok
-                ? { state: "ok", text: `已连通 · ${r.ms}ms` }
-                : { state: "fail", text: r.error ?? "测试失败" };
-              new Notice(r.ok ? `聊天模型可用（${r.ms}ms）` : `未验证生成能力：${r.error ?? "未知错误"}`);
-            } catch (e) {
-              if (key !== probeKey()) return;
-              const msg = e instanceof Error ? e.message : String(e);
-              this.status.chat = { state: "fail", text: msg };
-              new Notice("测试失败：" + msg);
-            } finally {
-              b.setButtonText(oldText).setDisabled(false);
-              this.paintStatus(this.statusEls.chat!, this.status.chat);
-            }
-          }),
-        );
-    }
-
+    });
   }
 
-  private renderConceptMapSection(container: HTMLElement): void {
+  private renderConceptMapSection(body: HTMLElement): void {
     const s = this.plugin.settings;
-    const { body } = this.collapsible(container, "概念图", false);
 
     new Setting(body)
-      .setName("方向")
+      .setName("概念图方向")
       .setDesc("Mermaid 布局方向")
       .addDropdown(d => {
         d.addOption("TD", "自上而下 (TD)");
@@ -348,7 +217,7 @@ export class CobrainSettingTab extends PluginSettingTab {
         });
       });
     new Setting(body)
-      .setName("详细度")
+      .setName("概念图详细度")
       .setDesc("概念图的节点密度")
       .addDropdown(d => {
         d.addOption("简", "简（核心 5-7 节点）");
@@ -361,8 +230,7 @@ export class CobrainSettingTab extends PluginSettingTab {
       });
   }
 
-  private renderConversationSection(container: HTMLElement): void {
-    const { body } = this.collapsible(container, "长对话", false);
+  private renderConversationSection(body: HTMLElement): void {
     new Setting(body).setName("对话输入预算").setDesc("按文本长度保守估算 token；请低于模型的上下文容量，并留出回答空间。超出预算时先整理旧消息，完整记录始终保留。")
       .addText(t => {
         t.inputEl.type = "number";
@@ -378,52 +246,67 @@ export class CobrainSettingTab extends PluginSettingTab {
       });
   }
 
-  private renderIndexSection(container: HTMLElement): void {
+  private renderIndexSection(body: HTMLElement, refresh: () => void, recount: () => void): void {
     const s = this.plugin.settings;
-    const { body } = this.collapsible(container, "索引范围与诊断", false);
-    body.createEl("p", { text: "普通文档对话不需要索引。启用后桌面端会自动上传范围内新建或修改的笔记，包括综述。关闭会清理分片并停止后续请求，已发出的请求无法撤回。" });
-    new Setting(body).setName("启用可选索引").addToggle(t => t.setValue(s.indexEnabled).onChange(async value => {
-      s.indexEnabled = value;
-      await this.plugin.indexScopeChanged().catch(e => this.plugin.reportError(e));
-    }));
-    new Setting(body).setName("允许索引完整会话导出").setDesc("默认排除会话记录。开启后，允许目录内的完整问答也会发送给嵌入服务。")
-      .addToggle(toggle => toggle.setValue(s.indexConversations).onChange(async value => {
-        s.indexConversations = value;
+    new Setting(body).setName("启用资料检索").setDesc("桌面会把允许目录内新建或修改的笔记全文分块发给嵌入服务。关闭会清理索引，已发出的请求无法撤回。")
+      .addToggle(t => t.setValue(s.indexEnabled).onChange(async value => {
+        if (!value) {
+          const { askConfirm } = await import("./ui/modals");
+          if (!await askConfirm(this.app, "关闭资料检索", "桌面会清理索引，保留原笔记。", "关闭检索")) { t.setValue(true); return; }
+        }
+        s.indexEnabled = value;
         await this.plugin.indexScopeChanged().catch(e => this.plugin.reportError(e));
+        this.renderSettings();
       }));
-    if (!Platform.isMobile) new Setting(body).setName("清空索引").setDesc("删除插件目录内的索引原文和向量，变更可能同步到其它设备。")
-      .addButton(b => b.setButtonText("清空索引").onClick(async () => {
-        const { askConfirm } = await import("./ui/modals");
-        if (!await askConfirm(this.app, "清空索引", "会删除全部分片，保留原笔记。", "清空")) return;
-        try { await this.plugin.resetIndexForEmbedModelChange(); new Notice("索引已清空。"); }
-        catch (e) { this.plugin.reportError(e); }
-      }));
+    this.endpoint(body, "embed");
     const scopeInput = (name: string, key: "indexIncludeFolders" | "indexExcludeFolders", desc: string) => {
       new Setting(body).setName(name).setDesc(desc).addTextArea(t => {
         t.setValue(s[key]).onChange(value => { s[key] = value; this.plugin.saveSettingsDebounced(); });
         // 输入目录名的中间状态不能立刻删除现有索引；失焦后再清理，检索本身始终按最新设置过滤。
-        t.inputEl.addEventListener("blur", () => void this.plugin.indexScopeChanged().catch(e => this.plugin.reportError(e)));
+        t.inputEl.addEventListener("blur", () => void this.plugin.indexScopeChanged().then(recount).catch(e => this.plugin.reportError(e)));
       });
     };
     scopeInput("允许索引的目录", "indexIncludeFolders", "逗号或换行分隔。留空不索引任何笔记；填写一个点表示允许整个库，再应用排除目录。");
     scopeInput("排除目录", "indexExcludeFolders", "逗号或换行分隔，优先于允许目录；隐藏目录始终跳过。");
-    new Setting(body).setName("检索最低分").addSlider(slider => {
+    new Setting(body).setName("允许索引完整会话导出").setDesc("默认排除会话记录。开启后，允许目录内的完整问答也会发送给嵌入服务。")
+      .addToggle(toggle => toggle.setValue(s.indexConversations).onChange(async value => {
+        s.indexConversations = value;
+        await this.plugin.indexScopeChanged().then(recount).catch(e => this.plugin.reportError(e));
+      }));
+    this.endpoint(body, "rerank");
+    new Setting(body).setName("启用结果重排")
+      .setDesc("手动搜索时将问题和最多 30 篇笔记各一个原文片段发给重排端点，可能产生费用。失败时保留混合排序。")
+      .addToggle(toggle => toggle.setValue(s.rerankEnabled).onChange(enabled => {
+        s.rerankEnabled = enabled; refresh(); this.plugin.saveSettingsDebounced();
+      }));
+    new Setting(body).setName("向量检索最低分").setDesc("关键词命中不受此分数限制").addSlider(slider => {
       slider.setLimits(0, 1, 0.01).setValue(s.retrievalMinScore).setDynamicTooltip().onChange(value => {
         s.retrievalMinScore = value; this.plugin.saveSettingsDebounced();
       });
     });
-    new Setting(body).setName("索引维护")
-      .addButton(b => b.setButtonText("重建允许范围").onClick(() => void this.plugin.rebuildIndex().catch(e => this.plugin.reportError(e))))
+    const maintenance = new Setting(body).setName("索引维护");
+    if (Platform.isMobile) maintenance.setDesc("手机只读取同步的索引，请在桌面重建。");
+    else maintenance.addButton(b => b.setButtonText("重建允许范围").onClick(() => void this.plugin.rebuildIndex().then(recount).catch(e => this.plugin.reportError(e))));
+    maintenance
       .addButton(b => b.setButtonText("查看状态").onClick(() => void this.plugin.showIndexStatus().catch(e => this.plugin.reportError(e))))
       .addButton(b => b.setButtonText("测试检索").onClick(() => this.plugin.openRetrievalTest()));
+    if (!Platform.isMobile) new Setting(body).setName("清空索引").setDesc("删除插件目录内的索引原文和向量，变更可能同步到其它设备。")
+      .addButton(b => b.setButtonText("清空索引").onClick(async () => {
+        const { askConfirm } = await import("./ui/modals");
+        if (!await askConfirm(this.app, "清空索引", "会删除全部分片，保留原笔记。", "清空")) return;
+        try { await this.plugin.resetIndexForEmbedModelChange(); recount(); new Notice("索引已清空。"); }
+        catch (e) { this.plugin.reportError(e); }
+      }));
   }
 
-  private renderNoteSection(container: HTMLElement): void {
+  private renderNoteSection(body: HTMLElement, status: HTMLElement): void {
     const s = this.plugin.settings;
-    const { body } = this.collapsible(container, "笔记", false);
-
-    this.text(body, "笔记目录", "存为笔记的目标目录", "noteFolder");
-    this.text(body, "标签", "逗号分隔，写入 frontmatter tags", "noteTags");
+    new Setting(body).setName("笔记目录").addText(t => t.setValue(s.noteFolder).onChange(value => {
+      s.noteFolder = value.trim(); status.setText(s.noteFolder || "库根目录"); this.plugin.saveSettingsDebounced();
+    }));
+    new Setting(body).setName("标签").setDesc("多个标签用逗号分隔").addText(t => t.setValue(s.noteTags).onChange(value => {
+      s.noteTags = value.trim(); this.plugin.saveSettingsDebounced();
+    }));
     new Setting(body)
       .setName("附原始问题")
       .setDesc("存为笔记时该项的默认勾选状态（每次保存仍可在选项框里单独调整）")
@@ -435,181 +318,39 @@ export class CobrainSettingTab extends PluginSettingTab {
       );
   }
 
-  private renderPromptSection(container: HTMLElement): void {
-    const { body } = this.collapsible(container, "提示词（可自定义）", false);
-    body.createEl("p", {
-      text: "提示词引导对话、概念图和笔记整理，但不保证事实或格式正确。自定义内容会保留，点「恢复默认」使用新版。",
-      cls: "cobrain-prompt-description",
-    });
-    this.promptTextArea(body, "副脑人设", "对话时的系统提示词", "tutorPrompt", DEFAULT_TUTOR_PROMPT);
-    this.promptTextArea(body, "概念图", "生成 Mermaid 概念图的提示词（方向/详细度由上方设置注入）", "conceptMapPrompt", DEFAULT_CONCEPT_MAP_PROMPT);
-    this.promptTextArea(body, "笔记综述", "把对话整理成笔记的提示词", "notePrompt", DEFAULT_NOTE_PROMPT);
-  }
-
-  private text(parent: HTMLElement, name: string, desc: string, key: StringKeys, ph = "", resetStatus?: EndpointKind): void {
+  private renderPromptSection(body: HTMLElement): void {
     const s = this.plugin.settings;
-    new Setting(parent).setName(name).setDesc(desc).addText(t =>
-      t.setPlaceholder(ph).setValue(s[key]).onChange(v => {
-        if (s[key] !== v.trim() && resetStatus) {
-          s[resetStatus === "chat" ? "llmKey" : "embedKey"] = "";
-          const field = parent.querySelector<HTMLInputElement>('input[type="password"], input[data-key]');
-          if (field) field.value = "";
-        }
-        s[key] = v.trim();
-        if (resetStatus) {
-          this.status[resetStatus] = { state: "untested" };
-          if (resetStatus === "embed") this.detected.embed = [];
-          else this.detected[resetStatus] = [];
-          // 端点已改,之前的检测作废:就地重绘状态灯 + 重建下拉(不整页重绘以免输入框失焦)
-          const el = this.statusEls[resetStatus];
-          if (el) this.paintStatus(el, this.status[resetStatus]);
-          this.refreshModelDropdown(resetStatus);
-        }
-        this.plugin.saveSettingsDebounced();
-      }),
-    );
-  }
-
-  // API Key 输入：密码态显示 + 眼睛按钮切换。设置页截屏/共享屏幕时不再裸奔明文密钥。
-  private secretText(parent: HTMLElement, name: string, desc: string, key: StringKeys, ph = "", resetStatus?: EndpointKind): void {
-    const s = this.plugin.settings;
-    let inputEl: HTMLInputElement | null = null;
-    new Setting(parent)
-      .setName(name)
-      .setDesc(desc)
-      .addText(t => {
-        inputEl = t.inputEl;
-        t.inputEl.type = "password"; t.inputEl.dataset.key = key;
-        t.setPlaceholder(ph).setValue(s[key]).onChange(v => {
-          s[key] = v.trim();
-          if (resetStatus) {
-            this.status[resetStatus] = { state: "untested" };
-            if (resetStatus === "embed") this.detected.embed = [];
-            else this.detected[resetStatus] = [];
-            const el = this.statusEls[resetStatus];
-            if (el) this.paintStatus(el, this.status[resetStatus]);
-            this.refreshModelDropdown(resetStatus);
-          }
-          this.plugin.saveSettingsDebounced();
+    for (const [name, key] of [["对话提示词", "tutorPrompt"], ["笔记综述提示词", "notePrompt"], ["概念图提示词", "conceptMapPrompt"]] as const) {
+      const row = new Setting(body).setName(name).setDesc(s[key] === DEFAULT_SETTINGS[key] ? "默认" : "自定义");
+      row.addButton(b => {
+        b.buttonEl.setAttribute("aria-label", "编辑" + name);
+        b.setButtonText("编辑").onClick(() => {
+          const original = s[key], plugin = this.plugin;
+          new class extends Modal {
+            onOpen(): void {
+              const root = this.contentEl;
+              root.addClass("cobrain-editor");
+              this.setTitle(name);
+              const field = root.createEl("textarea", { cls: "cobrain-setting-textarea", attr: { "aria-label": name } });
+              field.value = original;
+              const actions = root.createDiv({ cls: "cobrain-modal-actions" });
+              actions.createEl("button", { text: "恢复默认" }).onclick = () => { field.value = DEFAULT_SETTINGS[key]; };
+              actions.createEl("button", { text: "取消" }).onclick = () => this.close();
+              const save = actions.createEl("button", { text: "保存", cls: "mod-cta" });
+              save.onclick = () => {
+                if (s[key] !== original) { new Notice("提示词已在别处更新，请重新打开编辑。"); return; }
+                save.disabled = true;
+                s[key] = field.value;
+                void plugin.saveSettings().then(() => {
+                  row.setDesc(s[key] === DEFAULT_SETTINGS[key] ? "默认" : "自定义");
+                  this.close();
+                }).catch(e => { s[key] = original; save.disabled = false; plugin.reportError(e); });
+              };
+            }
+            onClose(): void { this.contentEl.empty(); }
+          }(this.app).open();
         });
-      })
-      .addExtraButton(b =>
-        b.setIcon("eye").setTooltip("显示 / 隐藏").onClick(() => {
-          if (!inputEl) return;
-          inputEl.type = inputEl.type === "password" ? "text" : "password";
-        }),
-      );
-  }
-
-  // 提示词等多行文本：不 trim（保留换行/缩进）
-  private promptTextArea(parent: HTMLElement, name: string, desc: string, key: StringKeys, defaultValue: string): void {
-    const s = this.plugin.settings;
-    let setValue: ((v: string) => void) | null = null;
-    const setting = new Setting(parent)
-      .setName(name)
-      .setDesc(desc)
-      .addTextArea(t => {
-        setValue = (v: string) => { t.setValue(v); };
-        t.setValue(s[key]).onChange(v => {
-          s[key] = v;
-          this.plugin.saveSettingsDebounced();
-        });
-        // 人设提示词动辄几百字，6 行的编辑窗口是在惩罚认真调提示词的用户
-        t.inputEl.rows = 14;
-        t.inputEl.addClass("cobrain-setting-textarea");
-      })
-      .addButton(b =>
-        b.setButtonText("恢复默认").onClick(async () => {
-          s[key] = defaultValue;
-          setValue?.(defaultValue);
-          await this.plugin.saveSettings();
-          new Notice(`${name}已恢复默认`);
-        }),
-      );
-    setting.settingEl.addClass("cobrain-prompt-setting");
-  }
-
-  private collapsible(
-    container: HTMLElement,
-    title: string,
-    open: boolean,
-  ): { body: HTMLElement; status: HTMLElement } {
-    const details = container.createEl("details", { cls: "cobrain-settings-section" });
-    details.open = open;
-    const summary = details.createEl("summary");
-    summary.createSpan({ text: title });
-    const status = summary.createSpan({ cls: "cobrain-endpoint-status" });
-    const body = details.createDiv({ cls: "cobrain-settings-section-body" });
-    return { body, status };
-  }
-
-  private paintStatus(el: HTMLElement, status: EndpointStatus): void {
-    el.removeClass("is-ok", "is-fail");
-    if (status.state === "ok") {
-      el.setText(`● ${status.text ?? "已连通"}`);
-      el.addClass("is-ok");
-      return;
-    }
-    if (status.state === "fail") {
-      el.setText(`✗ ${status.text ?? "失败"}`);
-      el.addClass("is-fail");
-      return;
-    }
-    el.setText(`○ ${status.text ?? "未测"}`);
-  }
-
-  private async changeModel(kind: EndpointKind, raw: string): Promise<void> {
-    const key = MODEL_KEY[kind], value = raw.trim(), settings = this.plugin.settings;
-    if (kind === "embed" && Platform.isMobile) {
-      this.modelInputs[kind]?.setValue(settings[key]);
-      this.refreshModelDropdown(kind);
-      new Notice("嵌入模型请在桌面端更换（移动端只读）");
-      return;
-    }
-    if (value === settings[key]) return;
-    settings[key] = value;
-    this.status[kind] = { state: "untested" };
-    const status = this.statusEls[kind];
-    if (status) this.paintStatus(status, this.status[kind]);
-    this.modelInputs[kind]?.setValue(value);
-    this.refreshModelDropdown(kind);
-    if (kind === "embed") {
-      await this.plugin.saveSettings();
-      await this.plugin.resetIndexForEmbedModelChange();
-      new Notice("嵌入模型已更换，旧索引已清空。请在桌面端重建允许范围的索引。");
-    } else this.plugin.saveSettingsDebounced();
-  }
-
-  private refreshModelDropdown(kind: EndpointKind): void {
-    const d = this.modelDropdowns[kind];
-    if (!d) return;
-    const current = this.plugin.settings[MODEL_KEY[kind]];
-    d.selectEl.empty();
-    d.addOption("", "从检测结果选择…");
-    for (const opt of this.modelOptions(kind, current)) d.addOption(opt.value, opt.label);
-    d.setValue(current);
-  }
-
-  private modelOptions(kind: EndpointKind, current: string): { value: string; label: string }[] {
-    if (kind === "embed") {
-      // current 始终并入,避免检测列表不含已存模型时下拉选不中(显示与实际不符)
-      const ids = ensureCurrentOption(this.detected.embed.map(m => m.id), current);
-      return ids.filter(Boolean).map(id => {
-        const dim = this.detected.embed.find(m => m.id === id)?.dim ?? 0;
-        return { value: id, label: dim ? `${id} · ${dim}维` : id };
       });
     }
-    const ids = ensureCurrentOption(this.detected[kind], current);
-    return ids.filter(Boolean).map(id => ({ value: id, label: id }));
-  }
-
-  private modelDesc(kind: EndpointKind, count: number): string {
-    if (kind === "embed") {
-      return this.detected.embed.length
-        ? `已检测到 ${count} 个实际可用嵌入模型`
-        : "可手填模型名称，离开输入框后保存；也可检测后选择。移动端沿用桌面配置";
-    }
-    if (this.detected[kind].length) return `已检测到 ${count} 个候选模型，下拉选择`;
-    return "可直接填写模型名称；检测只是辅助，不要求端点提供 /models";
   }
 }

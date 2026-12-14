@@ -94,7 +94,7 @@ try {
     await evaluate(`window.setMobile(${size.mobile}); document.body.classList.toggle("dark", ${!!size.dark});`);
     await new Promise(r => setTimeout(r, 80));
     const layout = await evaluate("window.layout()");
-    if (layout.overflow || !layout.composerVisible || layout.inputWidth < 150 || layout.sendHeight < 44) throw new Error(`${size.name} layout failed: ${JSON.stringify(layout)}`);
+    if (!layout.scopeFits || (size.name === "mobile-keyboard" && (layout.readingHeight < 235 || !layout.bodyButtons.includes("更多操作"))) || layout.overflow || !layout.composerVisible || layout.inputWidth < 150 || layout.sendHeight < 44) throw new Error(`${size.name} layout failed: ${JSON.stringify(layout)}`);
     layouts.push({ name: size.name, ...layout });
     const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
     await writeFile(path.join(output, `${size.name}.png`), Buffer.from(shot.data, "base64"));
@@ -107,7 +107,14 @@ try {
     { name: "settings-constrained", width: 480, height: 640, mobile: false, constrained: true },
   ]) {
     await send("Emulation.setDeviceMetricsOverride", { width: size.width, height: size.height, deviceScaleFactor: 1, mobile: size.mobile });
-    await evaluate(`window.setMobile(${size.mobile}); window.openSettingsTest(${!!size.constrained});`);
+    await evaluate(`window.setMobile(${size.mobile}); document.body.classList.toggle("dark", ${size.name === "settings-small"}); window.openSettingsTest(${!!size.constrained});`);
+    for (const mode of ["overview", "model", "prompt"]) {
+      const fit = await evaluate(`window.editorLayout("${mode}")`);
+      if (!fit) throw new Error(size.name + " " + mode + " editor overflow");
+      const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+      await writeFile(path.join(output, size.name + "-" + mode + ".png"), Buffer.from(shot.data, "base64"));
+    }
+    await evaluate("window.expandSettings()");
     const target = await evaluate("window.settingsScrollTarget()");
     await send("Input.dispatchMouseEvent", { type: "mouseWheel", ...target, deltaX: 0, deltaY: 600 });
     await new Promise(r => setTimeout(r, 100));
@@ -116,7 +123,7 @@ try {
     console.log(`${size.name}: ${JSON.stringify(layout)}`);
     const shot = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
     await writeFile(path.join(output, `${size.name}.png`), Buffer.from(shot.data, "base64"));
-    if (!layout.wheelMoved || !layout.canScroll || !layout.lastControlVisible || !layout.controlsFit || layout.openPanels !== 9) throw new Error(`${size.name} settings layout failed: ${JSON.stringify(layout)}`);
+    if (!layout.wheelMoved || !layout.canScroll || !layout.lastControlVisible || !layout.controlsFit || layout.openPanels !== 4) throw new Error(`${size.name} settings layout failed: ${JSON.stringify(layout)}`);
     await evaluate("window.closeSettingsTest()");
   }
   if (exceptions.length) throw new Error(`Browser exceptions: ${JSON.stringify(exceptions)}`);

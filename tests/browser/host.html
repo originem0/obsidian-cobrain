@@ -7,7 +7,7 @@ html,body { margin:0; padding:0; height:100%; min-width:0; background:var(--back
 #host { height:100vh; height:100dvh; width:100%; }
 button,input,textarea,select { font:inherit; color:inherit; border:1px solid var(--background-modifier-border); background:var(--background-primary); border-radius:5px; padding:6px 10px; }
 button { cursor:pointer; } button:disabled { opacity:.5; } .mod-cta { background:var(--interactive-accent); color:white; border-color:var(--interactive-accent); }
-a { color:var(--text-accent); } .modal-container { position:fixed; inset:0; background:#0006; z-index:100; display:grid; place-items:center; padding:12px; }
+a { color:var(--text-accent); } .modal-container { position:fixed; inset:0; background:#0006; z-index:300; display:grid; place-items:center; padding:12px; grid-template-columns:minmax(0,1fr); }
 .modal { width:min(540px,100%); max-height:90dvh; box-sizing:border-box; overflow:auto; padding:20px; background:var(--background-primary); border-radius:10px; }
 .menu { position:fixed; z-index:90; right:12px; top:48px; width:230px; max-height:85vh; overflow:auto; padding:6px; border:1px solid var(--background-modifier-border); border-radius:8px; background:var(--background-primary); box-shadow:var(--shadow-s); }
 .menu button,.suggestion-item { display:block; width:100%; text-align:left; border:none; min-height:40px; }

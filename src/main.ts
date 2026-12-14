@@ -4,6 +4,7 @@ import { CobrainSettings, CobrainSettingTab, normalizeSettingsData } from "./set
 import { ApiEmbedder } from "./rag/apiEmbedder";
 import { VectorStore, type QueryHit } from "./rag/vectorStore";
 import { Indexer, shouldIndexPath } from "./rag/indexer";
+import { rerank } from "./rag/rerank";
 import { Retriever } from "./rag/retriever";
 import { ChatClient } from "./llm/chatClient";
 import { Tutor } from "./tutor/tutor";
@@ -16,6 +17,12 @@ import { SessionStore } from "./chat/sessionStore";
 import { newSession, migrateLegacyDrafts, randomId, validSessionId, type ChatSession, type MaterialReference } from "./chat/session";
 import { RetrievalModal } from "./ui/retrievalModal";
 export type { SavedNoteState, ContextSummaryState } from "./chat/session";
+
+const endpoints = [
+  ["llmBaseUrl", "llmKey", "chat"],
+  ["embedBaseUrl", "embedKey", "embed"],
+  ["rerankBaseUrl", "rerankKey", "rerank"],
+] as const;
 
 export default class CobrainPlugin extends Plugin {
   settings!: CobrainSettings;
@@ -166,8 +173,9 @@ export default class CobrainPlugin extends Plugin {
   private hydrate(data: unknown): CobrainSettings {
     const s = normalizeSettingsData(data).settings;
     if (s.useSecretStorage) {
-      s.llmKey = requireApiVersion("1.11.4") && this.app.secretStorage ? this.app.secretStorage.getSecret("cobrain-chat-" + fnv1a64(s.llmBaseUrl)) ?? "" : "";
-      s.embedKey = requireApiVersion("1.11.4") && this.app.secretStorage ? this.app.secretStorage.getSecret("cobrain-embed-" + fnv1a64(s.embedBaseUrl)) ?? "" : "";
+      for (const [url, key, kind] of endpoints) {
+        s[key] = requireApiVersion("1.11.4") && this.app.secretStorage ? this.app.secretStorage.getSecret("cobrain-" + kind + "-" + fnv1a64(s[url])) ?? "" : "";
+      }
     }
     return s;
   }
@@ -194,7 +202,7 @@ export default class CobrainPlugin extends Plugin {
       const disk = this.hydrate(data), next = { ...disk };
       const dirty = changed();
       // 端点与密钥不能分别取自两份冲突配置。
-      for (const [url, key] of [["llmBaseUrl", "llmKey"], ["embedBaseUrl", "embedKey"]] as const) {
+      for (const [url, key] of endpoints) {
         if ((dirty.includes(url) || dirty.includes(key)) && (disk[url] !== this.baseline[url] || disk[key] !== this.baseline[key])
           && (disk[url] !== this.settings[url] || disk[key] !== this.settings[key])) {
           throw new Error("端点设置在别处已变化，请重新加载后核对密钥。");
@@ -210,12 +218,13 @@ export default class CobrainPlugin extends Plugin {
         if (draft) await this.archiveDrafts(draft);
         const stored = { ...next };
         if (stored.useSecretStorage) {
-          if (!this.supportsSecrets && (stored.llmKey || stored.embedKey)) throw new Error("当前版本无法写入 Obsidian 密钥库。");
-          if (requireApiVersion("1.11.4") && this.app.secretStorage) {
-            if (dirty.includes("llmKey") || dirty.includes("llmBaseUrl") || dirty.includes("useSecretStorage")) this.app.secretStorage.setSecret("cobrain-chat-" + fnv1a64(next.llmBaseUrl), next.llmKey);
-            if (dirty.includes("embedKey") || dirty.includes("embedBaseUrl") || dirty.includes("useSecretStorage")) this.app.secretStorage.setSecret("cobrain-embed-" + fnv1a64(next.embedBaseUrl), next.embedKey);
+          for (const [url, key, kind] of endpoints) {
+            if (!this.supportsSecrets && stored[key]) throw new Error("当前版本无法写入 Obsidian 密钥库。");
+            if (requireApiVersion("1.11.4") && this.app.secretStorage && (dirty.includes(key) || dirty.includes(url) || dirty.includes("useSecretStorage"))) {
+              this.app.secretStorage.setSecret("cobrain-" + kind + "-" + fnv1a64(next[url]), next[key]);
+            }
+            stored[key] = "";
           }
-          stored.llmKey = stored.embedKey = "";
         }
         await this.saveData({ settings: stored, sessionsMigrated: migrated, ...(index ? { index } : {}) });
       }
@@ -437,11 +446,11 @@ export default class CobrainPlugin extends Plugin {
 
   chatConfigProblem(): string | null {
     const s = this.settings;
-    return !s.llmBaseUrl || !s.llmKey || !s.llmModel ? "请先在设置中配置文本模型的地址、密钥和模型名称。" : null;
+    return !s.llmBaseUrl || !s.llmKey || !s.llmModel ? "请先在设置的「对话」中配置对话模型的地址、密钥和模型名称。" : null;
   }
   embedConfigProblem(): string | null {
     const s = this.settings;
-    return !s.embedBaseUrl || !s.embedKey || !s.embedModel ? "请先在可选资料检索设置中配置嵌入端点。" : null;
+    return !s.embedBaseUrl || !s.embedKey || !s.embedModel ? "请先在「资料检索」中配置嵌入端点。" : null;
   }
   openPluginSettings(): void {
     const setting = (this.app as unknown as { setting?: { open(): void; openTabById(id: string): void } }).setting;
@@ -510,7 +519,7 @@ export default class CobrainPlugin extends Plugin {
   private async rebuild(): Promise<void> {
     if (Platform.isMobile) { new Notice("请在桌面端重建索引。"); return; }
     if (!this.settings.indexEnabled || !parseFolders(this.settings.indexIncludeFolders).length) {
-      new Notice("先启用可选索引，并明确填写允许索引的目录。"); return;
+      new Notice("请在「资料检索」中启用检索并填写允许索引的目录。"); return;
     }
     const problem = this.embedConfigProblem();
     if (problem) { new Notice(problem); return; }
@@ -525,20 +534,68 @@ export default class CobrainPlugin extends Plugin {
     const epoch = this.indexEpoch, config = indexConfig(this.settings);
     return () => !this.disposed && epoch === this.indexEpoch && config === indexConfig(this.settings);
   }
-  async searchNotes(query: string, scope: RetrievalScope): Promise<QueryHit[]> {
+  async searchNotes(query: string, scope: RetrievalScope, active: () => boolean = () => true,
+    report: (message: string) => void = () => undefined): Promise<QueryHit[]> {
     if (!this.settings.indexEnabled || !parseFolders(this.settings.indexIncludeFolders).length) {
-      throw new Error("可选索引尚未启用。请先指定允许目录并在桌面端建立索引；也可以直接添加文档，无需检索。");
+      throw new Error("请在「资料检索」中启用检索、指定允许目录并在桌面建立索引。也可以直接添加文档。");
     }
     const problem = this.embedConfigProblem();
     if (problem) throw new Error(problem);
-    const hits = await this.retriever.retrieve(query, 12, scope);
-    return hits.filter(hit => {
-      const file = this.app.vault.getAbstractFileByPath(hit.path);
-      return file instanceof TFile && (this.settings.indexConversations || !this.indexStore.isConversation(hit.path))
-        && (Platform.isMobile || file.stat.mtime === this.store.getMtime(hit.path));
+    const guard = this.indexGuard();
+    const s = this.settings;
+    const { rerankEnabled, rerankModel, rerankBaseUrl, rerankKey } = s;
+    const valid = () => active() && guard() && s.rerankEnabled === rerankEnabled && s.rerankModel === rerankModel
+      && s.rerankBaseUrl === rerankBaseUrl && s.rerankKey === rerankKey;
+    const current = (path: string) => {
+      const file = this.app.vault.getAbstractFileByPath(path);
+      return file instanceof TFile && (s.indexConversations || !this.indexStore.isConversation(path))
+        && (Platform.isMobile || file.stat.mtime === this.store.getMtime(path));
+    };
+    const messages: string[] = [];
+    const hits = await this.retriever.retrieve(query, 30, scope, {
+      active: valid, current, warn: warning => messages.push(warning),
     });
+    if (!valid()) return [];
+    const verified = new Map<string, number>();
+    const fresh = (hit: QueryHit) => {
+      const file = this.app.vault.getAbstractFileByPath(hit.path);
+      return current(hit.path) && this.store.contains(hit) && (!verified.has(hit.path)
+        || (file instanceof TFile && verified.get(hit.path) === file.stat.mtime));
+    };
+    let ranked = hits.filter(fresh);
+    if (rerankEnabled && ranked.length > 1 && Platform.isMobile) {
+      // 移动端的同步时间可能与桌面不同。发送前确认旧片段仍属于当前文件。
+      for (const hit of ranked) {
+        if (!valid()) return [];
+        const file = this.app.vault.getAbstractFileByPath(hit.path);
+        if (!(file instanceof TFile)) continue;
+        const stamp = file.stat.mtime;
+        try {
+          if (fnv1a64(await this.app.vault.cachedRead(file)) === this.store.getHash(hit.path)) verified.set(hit.path, stamp);
+        } catch { /* 未能验证的片段不外发 */ }
+      }
+      if (!valid()) return [];
+      ranked = ranked.filter(hit => verified.has(hit.path) && fresh(hit));
+      if (ranked.length < hits.length) messages.push("已跳过未能核对版本的笔记");
+    }
+    if (rerankEnabled && ranked.length > 1) {
+      try {
+        const order = await rerank(s, query, ranked.map(hit => hit.text));
+        ranked = order.map(index => ranked[index]);
+        messages.push("已重排");
+      } catch (e) {
+        messages.push((e instanceof Error ? e.message : "重排失败") + "，保留原排序");
+      }
+    }
+    if (!valid()) return [];
+    report(messages.join("。"));
+    return ranked.filter(fresh).slice(0, 8);
   }
   openRetrievalTest(): void { new RetrievalModal(this.app, this).open(); }
+  async indexSummary() {
+    const summary = await this.indexStore.summary();
+    return { ...summary, legacy: summary.legacy || !!this.legacyDataIndex };
+  }
   async showIndexStatus(): Promise<void> {
     if (this.settings.indexEnabled) await this.whenIndexReady();
     const status = this.indexer.getStatus();

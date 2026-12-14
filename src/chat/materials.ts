@@ -98,7 +98,7 @@ export function formatMaterials(documents: MaterialDocument[], query: string, bu
   const sorted = sizes.map((_, i) => i).sort((a, b) => sizes[a] - sizes[b]);
   sorted.forEach((i, rank) => {
     const share = Math.floor(remaining / (sizes.length - rank));
-    if (share < Math.min(sizes[i], 256)) throw new Error("附加材料过多，请减少文档数量，或在高级设置中增加对话输入预算。");
+    if (share < Math.min(sizes[i], 256)) throw new Error("附加材料过多，请减少文档数量，或在「对话」设置中增加对话输入预算。");
     allocations[i] = Math.min(share, sizes[i]);
     remaining -= allocations[i];
   });
