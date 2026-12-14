@@ -1,5 +1,5 @@
 import { App, normalizePath } from "obsidian";
-import { formatWikiLink, sanitizeFilename, stripTrailingRelatedSection } from "./util/noteFormat";
+import { formatWikiLink, sanitizeFilename } from "./util/noteFormat";
 import type { CobrainSettings } from "./settings";
 
 export interface NotePayload {
@@ -25,24 +25,7 @@ export async function saveNote(app: App, settings: CobrainSettings, p: NotePaylo
   const folder = normalizePath(settings.noteFolder || "cobrain-note");
   await ensureFolder(app, folder);
 
-  const date = new Date().toISOString().slice(0, 10);
-  // 标签来自设置（中/英文逗号分隔）；空则不写 tags
-  const tags = (settings.noteTags || "").split(/[，,]/).map(t => t.trim()).filter(Boolean);
-  const body = stripTrailingRelatedSection(p.body);
-  const parts: string[] = ["---", `date: ${date}`];
-  if (tags.length) parts.push(`tags: ${JSON.stringify(tags)}`);
-  parts.push("status: seedling", "cobrain_generated: true", "cobrain_kind: summary");
-  parts.push("---", "", `# ${p.title}`, "", body, "");
-  if (p.mermaid) parts.push(p.mermaid, "");
-  if (p.sources?.length) {
-    parts.push("## 相关", "");
-    for (const s of p.sources) parts.push(`- ${formatWikiLink(s)}`);
-  }
-  if (p.conversation) {
-    parts.push("", "## 原始问题", "", p.conversation);
-  }
-  const content = parts.join("\n");
-
+  const content = formatNote(settings, p);
   const base = sanitizeFilename(p.title);
   let path = `${folder}/${base}.md`;
   if (app.vault.getAbstractFileByPath(path)) path = `${folder}/${base} ${Date.now()}.md`;
@@ -56,4 +39,24 @@ export async function saveConversation(app: App, settings: CobrainSettings, titl
   const path = `${folder}/${sanitizeFilename(title)} ${Date.now()}.md`;
   await app.vault.create(path, `---\ncobrain_generated: true\ncobrain_kind: conversation\n---\n\n${markdown}`);
   return path;
+}
+
+export function formatNote(settings: CobrainSettings, p: NotePayload): string {
+  const date = new Date().toISOString().slice(0, 10);
+  // 标签来自设置（中/英文逗号分隔）；空则不写 tags
+  const tags = (settings.noteTags || "").split(/[，,]/).map(t => t.trim()).filter(Boolean);
+
+  const parts: string[] = ["---", `date: ${date}`];
+  if (tags.length) parts.push(`tags: ${JSON.stringify(tags)}`);
+  parts.push("status: seedling", "cobrain_generated: true", "cobrain_kind: summary");
+  parts.push("---", "", `# ${p.title}`, "", p.body, "");
+  if (p.mermaid) parts.push(p.mermaid, "");
+  if (p.sources?.length) {
+    parts.push("## 相关", "");
+    for (const s of p.sources) parts.push(`- ${formatWikiLink(s)}`);
+  }
+  if (p.conversation) {
+    parts.push("", "## 原始问题", "", p.conversation);
+  }
+  return parts.join("\n");
 }

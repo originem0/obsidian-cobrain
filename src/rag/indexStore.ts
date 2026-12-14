@@ -5,7 +5,13 @@ import { fnv1a64 } from "../util/hash";
 // 索引分片持久化：index/<hash64(path)>.json 每篇一片 + index/meta.json({v,embedModel})。
 // 改一篇只写它的分片(消灭整份重写)；移动端只读——所有写方法 no-op，杜绝双写冲突。
 const META = "meta.json";
-const SHARD_V = 3;
+const SHARD_V = 4;
+export type Identity = { embedModel: string; endpoint: string };
+type Meta = Identity & { v: number; dimension: number; batch: string; revision: string };
+export function identity(s: { embedModel?: string; embedBaseUrl?: string }): Identity {
+  return { embedModel: s.embedModel ?? "", endpoint: fnv1a64((s.embedBaseUrl ?? "").replace(/\/+$/, "")) };
+}
+const unique = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
 
 export class IndexStore {
   constructor(
@@ -23,134 +29,123 @@ export class IndexStore {
   private shardName(path: string): string { return `${fnv1a64(path)}.json`; }
   private shardPath(path: string): string { return normalizePath(`${this.dir()}/${this.shardName(path)}`); }
 
-  // 启动加载：优先 index/ 分片；否则迁移旧 index.json；返回存储的 embedModel(换模型检测用)。
-  async load(opts: { legacyDataIndex?: unknown; onMigratedLegacyDataIndex?: () => Promise<void> } = {}): Promise<string | undefined> {
-    if (await this.adapter.exists(this.dir())) {
-      let embedModel: string | undefined;
-      const listed = await this.adapter.list(this.dir());
-      const shards: string[] = [];
-      for (const f of listed.files) {
-        const name = f.split("/").pop() ?? "";
-        if (name === META) {
-          try {
-            const parsed: unknown = JSON.parse(await this.adapter.read(f));
-            embedModel = (parsed && typeof parsed === "object" && "embedModel" in parsed && typeof parsed.embedModel === "string")
-              ? parsed.embedModel : undefined;
-          } catch { /* 坏 meta 忽略 */ }
-          continue;
-        }
-        if (name.endsWith(".json")) shards.push(f);
-      }
-      // 并行读分片：数百个文件串行 await 会拖慢加载（且这一步在 onload 之外后台跑）。读完再逐个反序列化进 store。
-      const contents = await Promise.all(
-        shards.map(f => this.adapter.read(f).then(
-          txt => ({ f, txt }),
-          e => { console.error("Cobrain: 分片读取失败", f, e); return null; },
-        )),
-      );
-      for (const c of contents) {
-        if (!c) continue;
+  private meta?: Meta;
+  private conversations = new Set<string>();
+  isConversation(path: string): boolean { return this.conversations.has(path); }
+  private seenRevision?: string;
+  private retryAfter = 0;
+  private writes: Promise<void> = Promise.resolve();
+  skipped = 0;
+  private async metadata(): Promise<Meta | undefined> {
+    if (!await this.adapter.exists(this.metaPath())) return;
+    try {
+      const meta = JSON.parse(await this.adapter.read(this.metaPath())) as Meta;
+      if (meta.v === SHARD_V && meta.embedModel && meta.endpoint && meta.batch && meta.revision
+        && Number.isSafeInteger(meta.dimension) && meta.dimension > 0) return meta;
+    } catch { /* 不使用无法确认来源的分片 */ }
+  }
+  async changed(): Promise<boolean> {
+    // 同步可能先送来元数据。版本变更立即刷新，损坏或迟到的分片限频重读。
+    return (await this.metadata())?.revision !== this.seenRevision || (this.skipped > 0 && Date.now() >= this.retryAfter);
+  }
+  async load(opts: { expected?: Identity; legacyDataIndex?: unknown } = {}): Promise<string | undefined> {
+    this.conversations.clear();
+    this.store.deserialize(null);
+    this.skipped = 0;
+    const meta = await this.metadata();
+    this.seenRevision = meta?.revision;
+    this.retryAfter = Date.now() + 60_000;
+    this.meta = meta;
+    if (!meta || (opts.expected && (meta.embedModel !== opts.expected.embedModel || meta.endpoint !== opts.expected.endpoint))) {
+      if (meta || opts.legacyDataIndex || await this.adapter.exists(this.legacyPath()) || await this.adapter.exists(this.dir())) this.skipped++;
+      this.meta = undefined;
+      return;
+    }
+    const files = (await this.adapter.list(this.dir())).files.filter(p => p.endsWith(".json") && p !== this.metaPath());
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < files.length) {
+        const file = files[cursor++];
         try {
-          const parsed: unknown = JSON.parse(c.txt);
-          // 同步冲突可能留下残缺分片；缺少路径时跳过，避免条目挂到无效路径上。
-          if (parsed && typeof parsed === "object" && "path" in parsed && typeof parsed.path === "string") {
-            this.store.deserializeFile(parsed as { path: string });
-          } else console.error("Cobrain: 分片缺少路径", c.f);
-        } catch (e) { console.error("Cobrain: 分片解析失败", c.f, e); }
+          const shard = JSON.parse(await this.adapter.read(file)) as Meta & { conversation: boolean } & Parameters<VectorStore["deserializeFile"]>[0];
+          if (typeof shard.conversation !== "boolean" || !shard.path || this.shardPath(shard.path) !== file || shard.batch !== meta.batch || shard.v !== meta.v
+            || shard.endpoint !== meta.endpoint || shard.embedModel !== meta.embedModel || shard.dimension !== meta.dimension
+            || !shard.revision || !Number.isFinite(shard.mtime) || !shard.hash) throw new Error("索引分片来源不符");
+          this.store.deserializeFile(shard);
+          if (shard.conversation) this.conversations.add(shard.path);
+        } catch { this.skipped++; }
       }
-      return embedModel;
-    }
-    // 迁移：旧单文件 index.json → 分片(首次加载一次性)。早于 #1 的 data.json.index 不再处理(那类装机早已迁移)。
-    if (await this.adapter.exists(this.legacyPath())) {
-      try {
-        const payload: unknown = JSON.parse(await this.adapter.read(this.legacyPath()));
-        // deserialize 期望特定形状，验证后传入
-        const shaped = (payload && typeof payload === "object") ? payload as { entries?: unknown[]; mtimes?: Record<string, number>; hashes?: Record<string, string> } : null;
-        this.store.deserialize(shaped);
-        const embedModel = (payload && typeof payload === "object" && "embedModel" in payload && typeof payload.embedModel === "string")
-          ? payload.embedModel : undefined;
-        await this.saveAll(embedModel);
-        if (!this.readOnly) await this.adapter.remove(this.legacyPath());
-        return embedModel;
-      } catch (e) {
-        console.error("Cobrain: 旧 index.json 迁移失败，按空索引处理", e);
-      }
-    }
-    if (opts.legacyDataIndex && typeof opts.legacyDataIndex === "object") {
-      try {
-        const payload = opts.legacyDataIndex as { entries?: unknown[]; mtimes?: Record<string, number>; hashes?: Record<string, string>; embedModel?: unknown };
-        this.store.deserialize(payload);
-        const embedModel = typeof payload.embedModel === "string" ? payload.embedModel : undefined;
-        if (!this.readOnly) {
-          await this.saveAll(embedModel);
-          await opts.onMigratedLegacyDataIndex?.();
-        }
-        return embedModel;
-      } catch (e) {
-        console.error("Cobrain: data.json.index 迁移失败，按空索引处理", e);
-      }
-    }
-    return undefined;
+    };
+    await Promise.all(Array.from({ length: Math.min(files.length, 4) }, worker));
+    return meta.embedModel;
   }
 
-  async saveFile(path: string): Promise<void> {
-    if (this.readOnly) return;
-    const sf = this.store.serializeFile(path);
-    if (!sf) { await this.removeFile(path); return; }
-    await this.ensureDir(this.dir());
-    await this.adapter.write(this.shardPath(path), JSON.stringify(sf));
+  // 文件间可并发计算。磁盘提交串行，首批只初始化一份元数据，写成功才对查询可见。
+  saveFile(path: string, staged: VectorStore, model: Identity, valid: () => boolean, conversation = false): Promise<void> {
+    const run = this.writes.then(async () => {
+      if (this.readOnly || !valid()) return;
+      const dimension = staged.dimension(), sf = staged.serializeFile(path);
+      if (!sf || !model.embedModel) throw new Error("缺少模型或分片。");
+      if (this.meta && (this.meta.endpoint !== model.endpoint || this.meta.embedModel !== model.embedModel
+        || this.meta.dimension !== dimension)) throw new Error("索引与当前嵌入配置不符，请清空后重建。");
+      const meta: Meta = { ...model, v: SHARD_V, dimension, batch: this.meta?.batch ?? unique(), revision: unique() };
+      await this.ensureDir(this.dir());
+      if (!valid()) return;
+      await this.adapter.write(this.shardPath(path), JSON.stringify({ ...sf, ...meta, conversation }));
+      if (conversation) this.conversations.add(path);
+      else this.conversations.delete(path);
+      this.meta = meta;
+      await this.adapter.write(this.metaPath(), JSON.stringify(meta));
+      if (!valid()) await this.removeFile(path);
+    });
+    this.writes = run.catch(() => undefined);
+    return run;
   }
-
   async removeFile(path: string): Promise<void> {
     if (this.readOnly) return;
+    this.conversations.delete(path);
+    // 旧格式的所有原文都在一个文件中，不能只删除对应的新分片。
+    if (await this.adapter.exists(this.legacyPath())) await this.adapter.remove(this.legacyPath());
     const p = this.shardPath(path);
-    if (await this.adapter.exists(p)) await this.adapter.remove(p);
+    if (await this.adapter.exists(p)) { await this.adapter.remove(p); await this.bump(); }
   }
-
-  async saveMeta(embedModel: string): Promise<void> {
+  private async bump(): Promise<void> {
+    const meta = this.meta ?? await this.metadata();
+    if (!meta) return;
+    this.meta = { ...meta, revision: unique() };
+    await this.adapter.write(this.metaPath(), JSON.stringify(this.meta));
+  }
+  async finalize(_embedModel: string): Promise<void> {
+    const paths = new Set(this.store.allPaths());
+    await this.prune(path => paths.has(path));
+  }
+  async prune(keep: (path: string, conversation: boolean) => boolean): Promise<void> {
     if (this.readOnly) return;
-    await this.ensureDir(this.dir());
-    await this.adapter.write(this.metaPath(), JSON.stringify({ v: SHARD_V, embedModel }));
-  }
-
-  // 全量写出所有分片 + meta + 清孤儿(迁移用)。
-  async saveAll(embedModel?: string): Promise<void> {
-    if (this.readOnly) return;
-    await this.ensureDir(this.dir());
-    const wanted = new Set<string>([META]);
-    for (const path of this.store.allPaths()) {
-      const sf = this.store.serializeFile(path);
-      if (!sf) continue;
-      const name = this.shardName(path);
-      wanted.add(name);
-      await this.adapter.write(normalizePath(`${this.dir()}/${name}`), JSON.stringify(sf));
+    if (await this.adapter.exists(this.legacyPath())) await this.adapter.remove(this.legacyPath());
+    if (!await this.adapter.exists(this.dir())) return;
+    let changed = false;
+    for (const p of (await this.adapter.list(this.dir())).files) {
+      if (!p.endsWith(".json") || p === this.metaPath()) continue;
+      const raw = await this.adapter.read(p);
+      let path = "", conversation = false;
+      try {
+        const shard = JSON.parse(raw) as { path: string; conversation?: boolean };
+        path = shard.path;
+        // 无类型标识的旧索引不能证明不含会话导出。
+        conversation = shard.conversation !== false;
+      } catch { /* 移除残片 */ }
+      if (typeof path === "string" && path && keep(path, conversation) && this.shardPath(path) === p) continue;
+      await this.adapter.remove(p); changed = true;
     }
-    await this.adapter.write(this.metaPath(), JSON.stringify({ v: SHARD_V, embedModel: embedModel ?? "" }));
-    await this.sweep(wanted);
+    if (changed) await this.bump();
   }
-
-  // 重建结束：写 meta + 清掉当前笔记集合之外的孤儿分片(改名/旧残留)。
-  async finalize(embedModel: string): Promise<void> {
-    if (Platform.isMobile) return;
-    const wanted = new Set<string>([META]);
-    for (const path of this.store.allPaths()) wanted.add(this.shardName(path));
-    await this.saveMeta(embedModel);
-    await this.sweep(wanted);
-  }
-
-  private async sweep(wanted: Set<string>): Promise<void> {
-    if (!(await this.adapter.exists(this.dir()))) return;
-    const listed = await this.adapter.list(this.dir());
-    for (const f of listed.files) {
-      const name = f.split("/").pop() ?? "";
-      if (name.endsWith(".json") && !wanted.has(name)) await this.adapter.remove(f);
-    }
-  }
-
-  // 换嵌入模型/清空：删掉整个 index/(store 已在外层 deserialize(null))。
   async clearAll(): Promise<void> {
     if (this.readOnly) return;
+    this.meta = undefined;
+    this.conversations.clear();
+    if (await this.adapter.exists(this.legacyPath())) await this.adapter.remove(this.legacyPath());
     if (await this.adapter.exists(this.dir())) await this.adapter.rmdir(this.dir(), true);
+    if (await this.adapter.exists(this.dir())) throw new Error("索引目录仍存在，请检查文件权限。");
   }
 
   private async ensureDir(dir: string): Promise<void> {

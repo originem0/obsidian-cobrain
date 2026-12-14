@@ -24,22 +24,25 @@ function toMemoryVector(e: Record<string, unknown>): { q: Int8Array; scale: numb
 
 export class VectorStore {
   // 运行时索引：向量以 int8(Int8Array)+scale 常驻，而非 float64，内存约降 8 倍。
-  private entries: Entry[] = [];
+  private files = new Map<string, Entry[]>();
   private mtimes: Record<string, number> = {};
   // 每文件内容哈希：用于跳过「内容没变」的重嵌（见 Indexer.indexFile）
   private hashes: Record<string, string> = {};
 
   setFile(path: string, mtime: number, chunks: ChunkInput[]): void {
-    this.removeFile(path);
-    chunks.forEach((c, i) => {
+    const entries = chunks.map((c, i) => {
+      if (!c.vector.length || !c.vector.every(Number.isFinite)) throw new Error("无效向量。");
       const { scale, bytes } = quantizeToBytes(c.vector);
-      this.entries.push({ path, chunkIdx: i, text: c.text, heading: c.heading, q: bytes, scale });
+      return { path, chunkIdx: i, text: c.text, heading: c.heading, q: bytes, scale };
     });
+    this.checkDimensions(entries);
+    this.files.set(path, entries);
+    delete this.hashes[path];
     this.mtimes[path] = mtime;
   }
 
   removeFile(path: string): void {
-    this.entries = this.entries.filter(e => e.path !== path);
+    this.files.delete(path);
     delete this.mtimes[path];
     delete this.hashes[path];
   }
@@ -47,7 +50,10 @@ export class VectorStore {
   // 改名/移动：把某篇的条目/mtime/hash 整体改键到新路径（内容没变，不重嵌）。
   renameFile(oldPath: string, newPath: string): void {
     if (oldPath === newPath) return;
-    for (const e of this.entries) if (e.path === oldPath) e.path = newPath;
+    const entries = this.files.get(oldPath);
+    if (!entries) return;
+    this.files.delete(oldPath);
+    this.files.set(newPath, entries.map(e => ({ ...e, path: newPath })));
     if (oldPath in this.mtimes) { this.mtimes[newPath] = this.mtimes[oldPath]; delete this.mtimes[oldPath]; }
     if (oldPath in this.hashes) { this.hashes[newPath] = this.hashes[oldPath]; delete this.hashes[oldPath]; }
   }
@@ -69,44 +75,46 @@ export class VectorStore {
   }
 
   async query(vector: number[], k: number, minScore = -Infinity, allowed?: (path: string) => boolean): Promise<QueryHit[]> {
-    // 快照 entries：大库分批 await 期间若有增删重置 this.entries，本次仍迭代稳定的旧数组，不崩（结果至多略陈旧）。
-    const entries = allowed ? this.entries.filter(e => allowed(e.path)) : this.entries;
     if (k <= 0) return [];
-    // 维度守卫：查询向量与索引向量维度不一致 → 换过模型但没重建索引。
-    // 不拦截的话点积会算出垃圾且不报错（曾踩过这个坑）。
-    if (entries.length && entries[0].q.length !== vector.length) {
-      throw new Error(
-        `嵌入维度不一致：查询 ${vector.length} 维，索引 ${entries[0].q.length} 维。请运行「Cobrain: 重建索引」`,
-      );
-    }
-    // int8 点积打分：dotQuantized 与「先反量化再点积」等价，故 minScore 仍可直接比较。
-    const big = entries.length > QUERY_YIELD_THRESHOLD;
-    const scored = new Array<{ e: Entry; score: number }>(entries.length);
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
-      scored[i] = { e, score: dotQuantized(vector, e.q, e.scale) };
-      if (big && i > 0 && i % QUERY_BATCH === 0) await yieldToMain();
-    }
-    scored.sort((a, b) => b.score - a.score);
-    // 按「笔记」去重返回 top-k：每篇只保留分数最高的那个 chunk。
-    // 旧实现取 top-k chunk，同一篇笔记的多个 chunk 会挤占名额，把别的相关笔记挤出榜；
-    // 中文长文的相似度分布又往往很平，于是稍逊但不同主题的好笔记容易被切掉。按篇去重让名额分散到更多笔记上。
     const hits: QueryHit[] = [];
-    const seen = new Set<string>();
-    for (const { e, score } of scored) {
-      // 大库打分会让出主线程；用户在这段时间收窄范围后，不能返回已经撤销的材料。
-      if (allowed && !allowed(e.path)) continue;
-      if (seen.has(e.path)) continue;
-      seen.add(e.path);
-      if (score < minScore) continue;
-      hits.push({ path: e.path, text: e.text, heading: e.heading, score });
-      if (hits.length >= k) break;
+    let scanned = 0;
+    const big = this.entryCount() > QUERY_YIELD_THRESHOLD;
+    const snapshot = new Map(this.files);
+    for (const [path, entries] of snapshot) {
+      if (allowed && !allowed(path)) continue;
+      let best: Entry | undefined, score = -Infinity;
+      for (const e of entries) {
+        const value = dotQuantized(vector, e.q, e.scale);
+        if (value > score) { best = e; score = value; }
+        if (big && ++scanned % QUERY_BATCH === 0) await yieldToMain();
+      }
+      if (!best || score < minScore || (hits.length === k && score <= hits[k - 1].score)) continue;
+      hits.push({ path, text: best.text, heading: best.heading, score });
+      hits.sort((a, b) => b.score - a.score);
+      if (hits.length > k) hits.pop();
     }
-    return hits;
+    return hits.filter(h => this.files.get(h.path) === snapshot.get(h.path) && (!allowed || allowed(h.path)));
+  }
+
+  dimension(): number {
+    const first = this.files.values().next().value;
+    return first?.[0]?.q.length ?? 0;
+  }
+  private checkDimensions(entries: Entry[]): void {
+    const dim = this.dimension() || entries[0]?.q.length;
+    if (!dim || entries.some(e => e.q.length !== dim)) throw new Error("嵌入维度不一致，请重建索引。");
+  }
+  adopt(path: string, source: VectorStore): void {
+    const entries = source.files.get(path);
+    if (!entries) throw new Error("没有可写入的分片。");
+    this.checkDimensions(entries);
+    this.files.set(path, entries);
+    this.mtimes[path] = source.mtimes[path];
+    this.hashes[path] = source.hashes[path];
   }
 
   serialize(): { v: number; entries: StoredEntry[]; mtimes: Record<string, number>; hashes: Record<string, string> } {
-    const entries = this.entries.map((e): StoredEntry => ({
+    const entries = [...this.files.values()].flat().map((e): StoredEntry => ({
       path: e.path, chunkIdx: e.chunkIdx, text: e.text, heading: e.heading, scale: e.scale, q: int8ToBase64(e.q),
     }));
     return { v: 2, entries, mtimes: this.mtimes, hashes: this.hashes };
@@ -117,48 +125,49 @@ export class VectorStore {
     data: { entries?: unknown[]; mtimes?: Record<string, number>; hashes?: Record<string, string> } | null,
   ): void {
     const raw = (data?.entries ?? []) as Array<Record<string, unknown>>;
-    this.entries = raw.map((e): Entry => {
-      const { q, scale } = toMemoryVector(e);
-      return {
-        path: e.path as string,
-        chunkIdx: e.chunkIdx as number,
-        text: e.text as string,
-        heading: e.heading as string,
-        q,
-        scale,
-      };
-    });
-    this.mtimes = data?.mtimes ?? {};
-    this.hashes = data?.hashes ?? {};
+    const groups = new Map<string, unknown[]>();
+    for (const entry of raw) {
+      const path = entry.path as string;
+      if (!groups.has(path)) groups.set(path, []);
+      groups.get(path)!.push(entry);
+    }
+    const next = new VectorStore();
+    for (const [path, entries] of groups) next.deserializeFile({ path, entries, mtime: data?.mtimes?.[path], hash: data?.hashes?.[path] });
+    this.files = next.files; this.mtimes = next.mtimes; this.hashes = next.hashes;
   }
 
   // 单篇分片序列化：entries 省去 path(在顶层)以减小体积；该篇无条目返回 null。
   serializeFile(path: string): { path: string; mtime: number; hash: string; entries: Omit<StoredEntry, "path">[] } | null {
-    const es = this.entries.filter(e => e.path === path);
+    const es = this.files.get(path) ?? [];
     if (!es.length) return null;
     const entries = es.map(e => ({ chunkIdx: e.chunkIdx, text: e.text, heading: e.heading, scale: e.scale, q: int8ToBase64(e.q) }));
     return { path, mtime: this.mtimes[path] ?? 0, hash: this.hashes[path] ?? "", entries };
   }
 
-  // 把单篇分片合并进 store(追加条目 + 设 mtime/hash)。兼容 q(量化) 与 vector(旧)。
-  deserializeFile(payload: { path: string; mtime?: number; hash?: string; entries?: unknown[] }): void {
-    const path = payload.path;
-    const raw = (payload.entries ?? []) as Array<Record<string, unknown>>;
-    for (const e of raw) {
+  // 整片验证完成后再替换，损坏的尾项不会留下半片结果。
+  deserializeFile(payload: { path: string; mtime?: number; hash?: string; entries?: unknown[]; dimension?: number }): void {
+    const { path, entries, mtime = 0, hash = "" } = payload;
+    if (typeof path !== "string" || !path || !Number.isFinite(mtime) || typeof hash !== "string"
+      || !Array.isArray(entries) || !entries.length) throw new Error("无效分片。");
+    const decoded = entries.map((item, i) => {
+      const e = item as Record<string, unknown>;
       const { q, scale } = toMemoryVector(e);
-      this.entries.push({
-        path,
-        chunkIdx: e.chunkIdx as number,
-        text: e.text as string,
-        heading: e.heading as string,
-        q,
-        scale,
-      });
-    }
-    if (payload.mtime != null) this.mtimes[path] = payload.mtime;
-    if (payload.hash != null) this.hashes[path] = payload.hash;
+      if (typeof e.text !== "string" || typeof e.heading !== "string" || e.chunkIdx !== i
+        || !Number.isFinite(scale) || scale < 0 || !q.length || (payload.dimension !== undefined && q.length !== payload.dimension)
+        || (typeof e.q === "string" ? typeof e.scale !== "number" : !Array.isArray(e.vector) || !e.vector.every(Number.isFinite))) {
+        throw new Error("无效分片内容。");
+      }
+      return { path, chunkIdx: i, text: e.text, heading: e.heading, q, scale };
+    });
+    this.checkDimensions(decoded);
+    this.files.set(path, decoded);
+    this.mtimes[path] = mtime; this.hashes[path] = hash;
   }
 
-  allPaths(): string[] { return Object.keys(this.mtimes); }
-  entryCount(): number { return this.entries.length; }
+  allPaths(): string[] { return [...this.files.keys()]; }
+  entryCount(): number {
+    let total = 0;
+    for (const entries of this.files.values()) total += entries.length;
+    return total;
+  }
 }

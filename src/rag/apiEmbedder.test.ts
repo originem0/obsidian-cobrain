@@ -2,7 +2,11 @@ jest.mock("obsidian", () => ({
   requestUrl: jest.fn(),
 }), { virtual: true });
 
-import { parseEmbeddingResponse } from "./apiEmbedder";
+import { requestUrl } from "obsidian";
+import { ApiEmbedder, parseEmbeddingResponse } from "./apiEmbedder";
+import { Indexer } from "./indexer";
+import { VectorStore } from "./vectorStore";
+import type { CobrainSettings } from "../settings";
 
 test("parseEmbeddingResponse 按 index 排序并归一化", () => {
   const out = parseEmbeddingResponse({
@@ -43,4 +47,31 @@ test.each([
   ["NaN", { data: [{ index: 0, embedding: [Number.NaN] }] }, 1],
 ])("parseEmbeddingResponse 拒绝异常返回：%s", (_name, payload, count) => {
   expect(() => parseEmbeddingResponse(payload, count)).toThrow();
+});
+
+test.each(["disable", "unload", "endpoint", "rename", "exclude", "retry"])("65 个分块在撤销后不再发下一批或重试 %s", async reason => {
+  (globalThis as any).window = globalThis;
+  jest.useFakeTimers();
+  try {
+    const settings = { indexEnabled: true, indexIncludeFolders: ".", indexExcludeFolders: "", embedBaseUrl: "test", embedModel: "m" } as CobrainSettings;
+    let active = true;
+    const file = { path: "a.md", stat: { mtime: 1 } };
+    const api = (requestUrl as jest.Mock).mockReset().mockImplementation(async req => {
+      const input = JSON.parse(req.body).input;
+      expect(input).toHaveLength(64);
+      if (reason === "disable") settings.indexEnabled = false;
+      if (reason === "unload") active = false;
+      if (reason === "endpoint") settings.embedBaseUrl = "other";
+      if (reason === "rename") file.path = "b.md";
+      if (reason === "exclude") settings.indexExcludeFolders = ".";
+      if (reason === "retry") { window.setTimeout(() => { active = false; }, 50); return { status: 429 }; }
+      return { status: 200, json: { data: input.map(() => ({ embedding: [1] })) } };
+    });
+    const indexer = new Indexer({ vault: { cachedRead: async () => "x".repeat(65000) } } as any,
+      new ApiEmbedder(settings), new VectorStore(), settings, () => active);
+    const pending = indexer.onModify(file as any, {} as any);
+    await jest.advanceTimersByTimeAsync(1100);
+    expect(await pending).toBe("removed");
+    expect(api).toHaveBeenCalledTimes(1);
+  } finally { jest.useRealTimers(); }
 });

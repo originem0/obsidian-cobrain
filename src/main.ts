@@ -1,3 +1,4 @@
+import { fnv1a64 } from "./util/hash";
 import { Plugin, Notice, TFile, TFolder, Modal, App, debounce, Platform, Editor, MarkdownFileInfo, WorkspaceLeaf, requireApiVersion } from "obsidian";
 import { CobrainSettings, CobrainSettingTab, normalizeSettingsData } from "./settings";
 import { ApiEmbedder } from "./rag/apiEmbedder";
@@ -7,10 +8,10 @@ import { Retriever } from "./rag/retriever";
 import { ChatClient } from "./llm/chatClient";
 import { Tutor } from "./tutor/tutor";
 import { ChatView, VIEW_TYPE_COBRAIN_CHAT } from "./ui/chatView";
-import { buildQuote, findHeadingAbove } from "./util/quote";
-import { IndexStore } from "./rag/indexStore";
+import { findHeadingAbove } from "./util/quote";
+import { IndexStore, identity } from "./rag/indexStore";
 import type { IndexFailure } from "./rag/indexer";
-import { parseFolders, type RetrievalScope } from "./rag/scope";
+import { indexConfig, parseFolders, type RetrievalScope } from "./rag/scope";
 import { SessionStore } from "./chat/sessionStore";
 import { newSession, migrateLegacyDrafts, randomId, validSessionId, type ChatSession, type MaterialReference } from "./chat/session";
 import { RetrievalModal } from "./ui/retrievalModal";
@@ -35,7 +36,14 @@ export default class CobrainPlugin extends Plugin {
   private sessionRequests = new Map<string, symbol>();
   private disposed = false;
   private indexReady: Promise<void> | null = null;
-  private indexLoaded = false;
+  private rebuilding?: Promise<void>;
+  private indexEpoch = 0;
+  private loadedIdentity = "";
+  private baseline!: CobrainSettings;
+  private savedMigration = false;
+  private backupDir = "";
+  private backups: string[] = [];
+  private clearLegacyIndex = false;
   private indexQueue: Promise<void> = Promise.resolve();
   private settingsQueue: Promise<void> = Promise.resolve();
   saveSettingsDebounced = debounce(() => void this.saveSettings().catch(e => this.reportError(e)), 400, true);
@@ -43,21 +51,23 @@ export default class CobrainPlugin extends Plugin {
   async onload(): Promise<void> {
     await this.loadSettings();
     const base = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+    this.backupDir = base + "/sessions";
     this.sessions = new SessionStore(this.app.vault.adapter, `${base}/sessions`, message => new Notice(message, 10000),
       (session, previousId) => this.sessionChanged(session, previousId), this.deviceId());
     await this.sessions.init();
+    await this.refreshBackups().catch(e => this.reportError(e));
     if (!this.sessionsMigrated) {
       for (const session of migrateLegacyDrafts(this.legacyDrafts)) {
         if (!this.sessions.has(session.id)) await this.sessions.save(session);
       }
       this.sessionsMigrated = true;
-      await this.saveSettings();
     }
+    if (!this.savedMigration || this.legacyDrafts) await this.saveSettings().catch(e => this.reportError(e));
     this.addSettingTab(new CobrainSettingTab(this.app, this));
     this.store = new VectorStore();
     this.indexStore = new IndexStore(this.app, this.manifest, this.store);
-    this.embedder = new ApiEmbedder(this.settings);
-    this.indexer = new Indexer(this.app, this.embedder, this.store, this.settings);
+    this.embedder = new ApiEmbedder(this.settings, () => !this.disposed);
+    this.indexer = new Indexer(this.app, this.embedder, this.store, this.settings, () => !this.disposed);
     this.retriever = new Retriever(this.embedder, this.store, this.settings, () => this.whenIndexReady());
     this.tutor = new Tutor(new ChatClient(this.settings), this.settings);
 
@@ -74,19 +84,23 @@ export default class CobrainPlugin extends Plugin {
     this.addCommand({ id: "reindex", name: "重建允许范围的索引", callback: () => void this.rebuildIndex().catch(e => this.reportError(e)) });
     this.addCommand({ id: "test-retrieval", name: "手动检索资料", callback: () => this.openRetrievalTest() });
     this.addCommand({ id: "index-status", name: "查看索引状态", callback: () => void this.showIndexStatus().catch(e => this.reportError(e)) });
+    this.addCommand({ id: "only-selection", name: "新会话只讨论选文", editorCallback: (editor, ctx) => void this.quoteSelection(editor, ctx, true).catch(e => this.reportError(e)) });
     this.addCommand({ id: "quote-selection", name: "讨论选中文本", editorCallback: (editor, ctx) => void this.quoteSelection(editor, ctx).catch(e => this.reportError(e)) });
     this.registerEvent(this.app.workspace.on("file-open", file => {
-      if (file?.extension === "md") this.lastDocumentPath = file.path;
+      if (file) this.lastDocumentPath = file.extension === "md" ? file.path : null;
     }));
     this.registerEvent(this.app.workspace.on("editor-menu", (menu, editor, ctx) => {
       if (!editor.getSelection().trim()) return;
+      menu.addItem(item => item.setTitle("新会话只讨论选文").setIcon("brain")
+        .onClick(() => void this.quoteSelection(editor, ctx, true).catch(e => this.reportError(e))));
       menu.addItem(item => item.setTitle("与副脑讨论选文").setIcon("brain")
         .onClick(() => void this.quoteSelection(editor, ctx).catch(e => this.reportError(e))));
     }));
     this.app.workspace.onLayoutReady(() => {
+      if (this.disposed) return;
       this.app.workspace.detachLeavesOfType("lt-chat");
       const file = this.app.workspace.getActiveFile();
-      if (file?.extension === "md") this.lastDocumentPath = file.path;
+      if (file) this.lastDocumentPath = file.extension === "md" ? file.path : null;
       if (!Platform.isMobile) {
         this.registerEvent(this.app.vault.on("create", f => { if (f instanceof TFile && f.extension === "md") this.scheduleReindex(f); }));
       }
@@ -96,58 +110,126 @@ export default class CobrainPlugin extends Plugin {
     }
     // 文档改名同步更新会话材料；选区内容仍保留原文快照。移动端也需要维护这些引用。
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
-      if (!(file instanceof TFolder) && (!(file instanceof TFile) || file.extension !== "md")) return;
+      if (!(file instanceof TFolder) && (!(file instanceof TFile) || file.extension !== "md")) {
+        if (!Platform.isMobile && oldPath.endsWith(".md")) this.removeIndexPaths(oldPath, false);
+        return;
+      }
       if (this.lastDocumentPath === oldPath || this.lastDocumentPath?.startsWith(`${oldPath}/`)) {
         this.lastDocumentPath = file.path + this.lastDocumentPath.slice(oldPath.length);
       }
       void this.updateMaterialPaths(oldPath, file.path).catch(e => this.reportError(e));
-      if (Platform.isMobile || !this.settings.indexEnabled) return;
-      this.clearModifyTimer(oldPath);
-      void this.whenIndexReady().then(() => this.enqueueIndexOperation(async () => {
-        const oldPaths = this.store.allPaths().filter(path => path === oldPath || path.startsWith(`${oldPath}/`));
-        for (const previous of oldPaths) {
-          const next = file.path + previous.slice(oldPath.length);
-          if (shouldIndexPath(next, this.settings)) {
-            this.store.renameFile(previous, next); await this.indexStore.saveFile(next);
-          } else this.store.removeFile(previous);
-          await this.indexStore.removeFile(previous);
-        }
-        if (file instanceof TFile && shouldIndexPath(file.path, this.settings) && this.store.getMtime(file.path) === null) this.scheduleReindex(file);
-        this.indexer.recordChange(file.path);
-      })).catch(e => this.reportError(e));
+      if (Platform.isMobile) return;
+      this.removeIndexPaths(oldPath, file instanceof TFolder);
+      const moved = file instanceof TFile ? [file] : this.app.vault.getMarkdownFiles().filter(f => f.path.startsWith(file.path + "/"));
+      for (const child of moved) this.scheduleReindex(child);
     }));
     if (!Platform.isMobile) {
-      this.registerEvent(this.app.vault.on("delete", f => {
-        for (const path of this.modifyTimers.keys()) if (path === f.path || path.startsWith(`${f.path}/`)) this.clearModifyTimer(path);
-        if (!this.indexReady) return;
-        void this.whenIndexReady().then(() => this.enqueueIndexOperation(async () => {
-          for (const path of this.store.allPaths()) {
-            if (path !== f.path && !path.startsWith(`${f.path}/`)) continue;
-            this.indexer.onDelete(path); await this.indexStore.removeFile(path);
-          }
-        })).catch(e => this.reportError(e));
-      }));
+      this.registerEvent(this.app.vault.on("delete", file => this.removeIndexPaths(file.path, !(file instanceof TFile))));
     }
     // 文档对话不加载索引、不请求嵌入；首次明确检索或允许范围内的编辑才延迟加载。
   }
 
+  private removeIndexPaths(root: string, folder: boolean): void {
+    const matches = (path: string) => path === root || path.startsWith(root + "/");
+    for (const path of this.modifyTimers.keys()) if (matches(path)) this.clearModifyTimer(path);
+    void this.enqueueIndexOperation(async () => {
+      for (const path of this.store.allPaths()) if (matches(path)) this.indexer.onDelete(path);
+      if (folder) await this.indexStore.prune(p => !matches(p));
+      else await this.indexStore.removeFile(root);
+      await this.dropLegacyIndex();
+    }).catch(e => this.reportError(e));
+  }
+
+  private async refreshBackups(): Promise<void> {
+    const paths = (await this.app.vault.adapter.list(this.backupDir)).files;
+    this.backups = paths.filter(p => /^legacy-drafts-[0-9a-f]{16}\.backup$/.test(p.slice(this.backupDir.length + 1)) && p.startsWith(this.backupDir + "/"));
+  }
+  private async archiveDrafts(drafts: unknown): Promise<void> {
+    const text = JSON.stringify(drafts), path = this.backupDir + "/legacy-drafts-" + fnv1a64(text) + ".backup";
+    const adapter = this.app.vault.adapter;
+    if (!await adapter.exists(path)) await adapter.write(path, text);
+    if (await adapter.read(path) !== text) throw new Error("草稿备份校验失败，旧配置已保留。");
+    if (!this.backups.includes(path)) this.backups.push(path);
+  }
+  get hasLegacyDrafts(): boolean { return !!this.legacyDrafts || this.backups.length > 0; }
+  async clearMigrationBackup(): Promise<void> {
+    await this.saveSettings();
+    await this.refreshBackups();
+    for (const path of this.backups) await this.app.vault.adapter.remove(path);
+    await this.refreshBackups();
+  }
+  private async dropLegacyIndex(): Promise<void> {
+    if (!this.legacyDataIndex || Platform.isMobile) return;
+    this.clearLegacyIndex = true; await this.saveSettings();
+  }
+  get supportsSecrets(): boolean { return requireApiVersion("1.11.4") && !!this.app?.secretStorage; }
+  private hydrate(data: unknown): CobrainSettings {
+    const s = normalizeSettingsData(data).settings;
+    if (s.useSecretStorage) {
+      s.llmKey = requireApiVersion("1.11.4") && this.app.secretStorage ? this.app.secretStorage.getSecret("cobrain-chat-" + fnv1a64(s.llmBaseUrl)) ?? "" : "";
+      s.embedKey = requireApiVersion("1.11.4") && this.app.secretStorage ? this.app.secretStorage.getSecret("cobrain-embed-" + fnv1a64(s.embedBaseUrl)) ?? "" : "";
+    }
+    return s;
+  }
   async loadSettings(): Promise<void> {
     const data: unknown = await this.loadData();
-    const normalized = normalizeSettingsData(data);
-    this.settings = normalized.settings;
-    this.legacyDataIndex = normalized.legacyIndex;
+    this.settings = this.hydrate(data);
+    this.baseline = { ...this.settings };
+    this.legacyDataIndex = normalizeSettingsData(data).legacyIndex;
     const raw = data && typeof data === "object" ? data as Record<string, unknown> : {};
     this.legacyDrafts = raw.chatDrafts;
-    this.sessionsMigrated = raw.sessionsMigrated === true;
-    this.lastSessionId = typeof raw.lastSessionId === "string" ? raw.lastSessionId : null;
+    this.savedMigration = this.sessionsMigrated = raw.sessionsMigrated === true;
+    const last: unknown = requireApiVersion("1.8.7") ? this.app?.loadLocalStorage?.("cobrain-last-session") : null;
+    this.lastSessionId = validSessionId(last) ? last : null;
   }
-  saveSettings(): Promise<void> {
-    const run = this.settingsQueue.catch(() => undefined).then(() => this.saveData({
-      settings: this.settings, lastSessionId: this.lastSessionId, sessionsMigrated: this.sessionsMigrated,
-      // 保留原草稿作为迁移备份，但不再修改或恢复它们；删除新会话不会使旧草稿复活。
-      ...(this.legacyDrafts ? { chatDrafts: this.legacyDrafts } : {}),
-      ...(this.legacyDataIndex ? { index: this.legacyDataIndex } : {}),
-    }));
+  onExternalSettingsChange(): Promise<void> { return this.syncSettings(true); }
+  saveSettings(): Promise<void> { return this.syncSettings(false); }
+  private syncSettings(external: boolean): Promise<void> {
+    const run = this.settingsQueue.catch(() => undefined).then(async () => {
+      const keys = Object.keys(this.settings) as (keyof CobrainSettings)[];
+      const changed = () => keys.filter(k => this.baseline[k] !== this.settings[k]);
+      if (!external && !changed().length && this.savedMigration === this.sessionsMigrated && !this.legacyDrafts && !this.clearLegacyIndex) return;
+      const data: unknown = await this.loadData();
+      const raw = data && typeof data === "object" ? data as Record<string, unknown> : {};
+      const disk = this.hydrate(data), next = { ...disk };
+      const dirty = changed();
+      // 端点与密钥不能分别取自两份冲突配置。
+      for (const [url, key] of [["llmBaseUrl", "llmKey"], ["embedBaseUrl", "embedKey"]] as const) {
+        if ((dirty.includes(url) || dirty.includes(key)) && (disk[url] !== this.baseline[url] || disk[key] !== this.baseline[key])
+          && (disk[url] !== this.settings[url] || disk[key] !== this.settings[key])) {
+          throw new Error("端点设置在别处已变化，请重新加载后核对密钥。");
+        }
+      }
+      for (const k of dirty) Object.assign(next, { [k]: this.settings[k] });
+      const clearIndex = this.clearLegacyIndex;
+      const migrated = this.sessionsMigrated || raw.sessionsMigrated === true;
+      const draft = raw.chatDrafts, index = clearIndex ? undefined : raw.index;
+      const write = dirty.length || draft || clearIndex || migrated !== this.savedMigration;
+      const previous = { ...this.settings };
+      if (write) {
+        if (draft) await this.archiveDrafts(draft);
+        const stored = { ...next };
+        if (stored.useSecretStorage) {
+          if (!this.supportsSecrets && (stored.llmKey || stored.embedKey)) throw new Error("当前版本无法写入 Obsidian 密钥库。");
+          if (requireApiVersion("1.11.4") && this.app.secretStorage) {
+            if (dirty.includes("llmKey") || dirty.includes("llmBaseUrl") || dirty.includes("useSecretStorage")) this.app.secretStorage.setSecret("cobrain-chat-" + fnv1a64(next.llmBaseUrl), next.llmKey);
+            if (dirty.includes("embedKey") || dirty.includes("embedBaseUrl") || dirty.includes("useSecretStorage")) this.app.secretStorage.setSecret("cobrain-embed-" + fnv1a64(next.embedBaseUrl), next.embedKey);
+          }
+          stored.llmKey = stored.embedKey = "";
+        }
+        await this.saveData({ settings: stored, sessionsMigrated: migrated, ...(index ? { index } : {}) });
+      }
+      for (const k of keys) if (this.settings[k] === previous[k]) Object.assign(this.settings, { [k]: next[k] });
+      this.savedMigration = this.sessionsMigrated = migrated;
+      this.legacyDrafts = undefined; this.legacyDataIndex = index;
+      if (clearIndex) this.clearLegacyIndex = false;
+      const scopeChanged = indexConfig(this.baseline) !== indexConfig(next);
+      this.baseline = next;
+      if (scopeChanged && this.indexer) {
+        this.invalidateIndex();
+        if (external || indexConfig(previous) !== indexConfig(next)) void this.cleanScope().catch(e => this.reportError(e));
+      }
+    });
     this.settingsQueue = run;
     return run;
   }
@@ -163,7 +245,7 @@ export default class CobrainPlugin extends Plugin {
   }
   currentDocument(): TFile | null {
     const active = this.app.workspace.getActiveFile();
-    if (active?.extension === "md") this.lastDocumentPath = active.path;
+    if (active) this.lastDocumentPath = active.extension === "md" ? active.path : null;
     const file = this.lastDocumentPath ? this.app.vault.getAbstractFileByPath(this.lastDocumentPath) : null;
     return file instanceof TFile && file.extension === "md" ? file : null;
   }
@@ -185,7 +267,7 @@ export default class CobrainPlugin extends Plugin {
   }
   async rememberSession(id: string): Promise<void> {
     this.lastSessionId = id;
-    await this.saveSettings();
+    if (requireApiVersion("1.8.7")) this.app?.saveLocalStorage?.("cobrain-last-session", id);
   }
   acquireSessionRequest(id: string): (() => void) | null {
     if (this.sessionRequests.has(id)) return null;
@@ -201,10 +283,12 @@ export default class CobrainPlugin extends Plugin {
       const token = this.sessionRequests.get(previousId);
       if (token) { this.sessionRequests.delete(previousId); this.sessionRequests.set(session.id, token); }
       const pending = this.sessionTimers.get(previousId);
-      if (pending?.session === session) { window.clearTimeout(pending.timer); this.sessionTimers.delete(previousId); }
+      if (pending?.session === session) {
+        window.clearTimeout(pending.timer); this.sessionTimers.delete(previousId);
+        void this.persistSession(session, false).catch(e => this.reportError(e));
+      }
       if (this.lastSessionId === previousId) {
-        this.lastSessionId = session.id;
-        void this.saveSettings().catch(e => this.reportError(e));
+        void this.rememberSession(session.id).catch(e => this.reportError(e));
       }
     }
     for (const view of this.chatViews()) {
@@ -215,7 +299,7 @@ export default class CobrainPlugin extends Plugin {
     void Promise.resolve(this.app.workspace.requestSaveLayout()).catch(e => this.reportError(e));
   }
   async persistSession(session: ChatSession, immediate = true): Promise<void> {
-    session.updatedAt = Date.now();
+    if (!immediate) session.updatedAt = Date.now();
     if (session.title === "新对话") {
       const first = session.history.find(m => m.role === "user")?.content.trim();
       if (first) session.title = first.split("\n").find(Boolean)?.replace(/^>\s*/, "").slice(0, 50) || "新对话";
@@ -227,17 +311,18 @@ export default class CobrainPlugin extends Plugin {
       const id = session.id;
       const timer = window.setTimeout(() => {
         this.sessionTimers.delete(id);
-        void this.sessions.save(session).catch(e => this.reportError(e));
+        void this.sessions.save(session, true).catch(e => this.reportError(e));
       }, 450);
       this.sessionTimers.set(session.id, { timer, session });
     }
   }
   async flushSessions(): Promise<void> {
-    for (const { timer, session } of this.sessionTimers.values()) {
+    for (const [id, { timer, session }] of this.sessionTimers) {
+      this.sessionTimers.delete(id);
       window.clearTimeout(timer);
       await this.sessions.save(session);
     }
-    this.sessionTimers.clear();
+
     await this.sessions.flush();
   }
   async deleteSession(id: string): Promise<void> {
@@ -246,9 +331,15 @@ export default class CobrainPlugin extends Plugin {
     await Promise.all(views.map(view => view.waitForCompletion()));
     const pending = this.sessionTimers.get(id);
     if (pending) { window.clearTimeout(pending.timer); this.sessionTimers.delete(id); }
-    await this.sessions.delete(id);
-    if (this.lastSessionId === id) this.lastSessionId = null;
-    await this.saveSettings();
+    try { await this.sessions.delete(id); }
+    catch (e) {
+      if (pending) await this.persistSession(pending.session, false);
+      throw e;
+    }
+    if (this.lastSessionId === id) {
+      this.lastSessionId = null;
+      if (requireApiVersion("1.8.7")) this.app.saveLocalStorage("cobrain-last-session", null);
+    }
     if (views.length) {
       const latest = this.sessions.list()[0];
       const replacement = latest ? await this.sessions.get(latest.id) : await this.createSession();
@@ -296,31 +387,50 @@ export default class CobrainPlugin extends Plugin {
     await this.revealOrOpenChatView();
     return this.chatViews().find(v => v.sessionId === this.lastSessionId) ?? this.chatViews()[0] ?? null;
   }
-  private async quoteSelection(editor: Editor, ctx: MarkdownFileInfo): Promise<void> {
+  private async quoteSelection(editor: Editor, ctx: MarkdownFileInfo, only = false): Promise<void> {
     const text = editor.getSelection();
     if (!text.trim() || !ctx.file) return;
     this.lastDocumentPath = ctx.file.path;
     const heading = findHeadingAbove(editor.getValue().split("\n"), editor.getCursor("from").line) ?? undefined;
+    const meta = this.app.metadataCache.getFileCache(ctx.file)?.frontmatter;
+    const author: unknown = meta?.author;
     const reference: MaterialReference = {
       id: `selection:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`,
-      path: ctx.file.path, kind: "selection", origin: "unknown", text, heading,
+      path: ctx.file.path, kind: "selection", origin: meta?.cobrain_generated === true ? "generated" : "unknown", text, heading,
+      author: Array.isArray(author) ? author.join("、") : typeof author === "string" ? author : undefined,
+      source: typeof meta?.source === "string" ? meta.source : undefined,
     };
+    if (only) {
+      const session = newSession([reference]);
+      await this.sessions.save(session); await this.openSession(session.id); return;
+    }
     const view = await this.activateChatView();
-    view?.quoteIntoInput(buildQuote(text, this.app.metadataCache.fileToLinktext(ctx.file, "", true), heading ?? null), reference);
+    const id = view?.sessionId;
+    await view?.waitForCompletion();
+    if (view && id === view.sessionId) view.attachSelection(reference);
+    else new Notice("会话已切换，选文未添加。");
+  }
+  releaseSession(session: ChatSession, except?: ChatView): void {
+    if (this.sessionTimers.has(session.id) || this.sessionRequests.has(session.id)) return;
+    if (!this.chatViews().some(v => v !== except && v.sessionId === session.id)) this.sessions.release(session.id);
   }
   private async updateMaterialPaths(oldPath: string, path: string): Promise<void> {
-    for (const info of this.sessions.list()) {
-      const session = await this.sessions.get(info.id);
-      let changed = false;
-      for (const material of session.materials) {
-        if (material.path === oldPath || material.path.startsWith(`${oldPath}/`)) {
-          material.path = path + material.path.slice(oldPath.length);
-          if (material.kind === "document") material.id = `document:${material.path}`;
-          changed = true;
+    for (const id of this.sessions.referencing(oldPath)) {
+      try {
+        const session = await this.sessions.get(id);
+        let changed = false;
+        for (const material of session.materials) {
+          if (material.path === oldPath || material.path.startsWith(`${oldPath}/`)) {
+            material.path = path + material.path.slice(oldPath.length);
+            if (material.kind === "document") material.id = `document:${material.path}`;
+            changed = true;
+          }
         }
-      }
-      session.sources = session.sources.map(source => source === oldPath || source.startsWith(`${oldPath}/`) ? path + source.slice(oldPath.length) : source);
-      if (changed) await this.persistSession(session);
+        const sources = session.sources.map(source => source === oldPath || source.startsWith(`${oldPath}/`) ? path + source.slice(oldPath.length) : source);
+        if (sources.some((p, i) => p !== session.sources[i])) { session.sources = sources; changed = true; }
+        if (changed) await this.persistSession(session);
+        this.releaseSession(session);
+      } catch (e) { this.reportError(e); }
     }
     for (const view of this.chatViews()) view.refreshSessionHeader();
   }
@@ -338,56 +448,82 @@ export default class CobrainPlugin extends Plugin {
     if (!setting) { new Notice("请在设置 → 第三方插件 → Cobrain 中配置"); return; }
     setting.open(); setting.openTabById(this.manifest.id);
   }
+  private invalidateIndex(): void {
+    this.indexEpoch++;
+    this.indexer.invalidate();
+    for (const path of this.modifyTimers.keys()) this.clearModifyTimer(path);
+  }
   async whenIndexReady(): Promise<void> {
-    if (!this.settings.indexEnabled) return;
-    if (!this.indexReady) this.indexReady = this.loadIndex().catch(e => { this.indexReady = null; throw e; });
+    if (this.disposed || !this.settings.indexEnabled) return;
+    const key = JSON.stringify([identity(this.settings), this.settings.indexConversations]);
+    if (this.indexReady && this.loadedIdentity && (this.loadedIdentity !== key || (Platform.isMobile && await this.indexStore.changed()))) {
+      await this.indexReady;
+      this.indexReady = null;
+    }
+    if (!this.indexReady) {
+      this.loadedIdentity = key;
+      this.indexReady = this.enqueueIndexOperation(() => this.loadIndex()).catch(e => { this.indexReady = null; throw e; });
+    }
     await this.indexReady;
   }
   private async loadIndex(): Promise<void> {
     await new Promise<void>(resolve => this.app.workspace.onLayoutReady(resolve));
     if (this.disposed) return;
-    const model = await this.indexStore.load({
-      legacyDataIndex: this.legacyDataIndex,
-      onMigratedLegacyDataIndex: async () => { this.legacyDataIndex = undefined; await this.saveSettings(); },
-    });
-    if (model && model !== this.settings.embedModel) {
-      this.store.deserialize(null);
-      if (!Platform.isMobile) await this.indexStore.clearAll();
-      new Notice("嵌入模型与索引不一致，已停用旧索引。请在桌面端重建允许范围的索引。");
-    }
+    await this.indexStore.load({ expected: identity(this.settings), legacyDataIndex: this.legacyDataIndex });
+    if (this.disposed) return;
+    if (this.indexStore.skipped) new Notice("部分索引损坏或无法确认模型和端点，已停用。请在桌面端重建。");
     for (const path of this.store.allPaths()) {
-      if (!shouldIndexPath(path, this.settings) || !(this.app.vault.getAbstractFileByPath(path) instanceof TFile)) this.store.removeFile(path);
+      const file = this.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile) || !shouldIndexPath(path, this.settings)
+        || (!this.settings.indexConversations && this.indexStore.isConversation(path)) || (!Platform.isMobile && file.stat.mtime !== this.store.getMtime(path))) {
+        this.store.removeFile(path);
+        if (!Platform.isMobile) await this.indexStore.removeFile(path);
+      }
     }
-    this.indexLoaded = true;
+  }
+  private async cleanScope(): Promise<void> {
+    await this.enqueueIndexOperation(async () => {
+      const keep = (path: string, conversation = this.indexStore.isConversation(path)) =>
+        (!conversation || this.settings.indexConversations) && shouldIndexPath(path, this.settings)
+        && this.app.vault.getAbstractFileByPath(path) instanceof TFile;
+      for (const path of this.store.allPaths()) if (!keep(path)) this.store.removeFile(path);
+      if (!Platform.isMobile) await this.indexStore.prune(keep);
+    });
+    await this.dropLegacyIndex();
   }
   async indexScopeChanged(): Promise<void> {
+    this.invalidateIndex();
     await this.saveSettings();
-    if (this.indexReady) {
-      await this.indexReady;
-      await this.enqueueIndexOperation(async () => {
-        for (const path of this.store.allPaths()) {
-          if (!shouldIndexPath(path, this.settings)) {
-            this.store.removeFile(path);
-            if (!Platform.isMobile) await this.indexStore.removeFile(path);
-          }
-        }
-      });
-    }
+    await this.cleanScope();
+    this.indexReady = null;
   }
   async resetIndexForEmbedModelChange(): Promise<void> {
-    if (this.indexReady) await this.indexReady.catch(() => undefined);
+    this.invalidateIndex();
     await this.enqueueIndexOperation(async () => { this.store.deserialize(null); await this.indexStore.clearAll(); });
-    this.indexReady = null; this.indexLoaded = false;
+    await this.dropLegacyIndex();
+    this.indexReady = null;
   }
-  async rebuildIndex(): Promise<void> {
-    if (Platform.isMobile) { new Notice("请在桌面端重建索引；文档对话无需索引。 "); return; }
+  rebuildIndex(): Promise<void> {
+    if (!this.rebuilding) this.rebuilding = this.rebuild().finally(() => { this.rebuilding = undefined; });
+    return this.rebuilding;
+  }
+  private async rebuild(): Promise<void> {
+    if (Platform.isMobile) { new Notice("请在桌面端重建索引。"); return; }
     if (!this.settings.indexEnabled || !parseFolders(this.settings.indexIncludeFolders).length) {
-      new Notice("先在高级设置中启用可选索引，并明确填写允许索引的目录。"); return;
+      new Notice("先启用可选索引，并明确填写允许索引的目录。"); return;
     }
     const problem = this.embedConfigProblem();
     if (problem) { new Notice(problem); return; }
+    const valid = this.indexGuard();
     await this.whenIndexReady();
-    await this.enqueueIndexOperation(() => this.indexer.reindexAll(this.indexStore, this.settings.embedModel, { force: true }));
+    await this.enqueueIndexOperation(async () => {
+      if (valid()) await this.indexer.reindexAll(this.indexStore, this.settings.embedModel);
+    });
+    if (valid()) await this.dropLegacyIndex();
+  }
+  private indexGuard(): () => boolean {
+    const epoch = this.indexEpoch, config = indexConfig(this.settings);
+    return () => !this.disposed && epoch === this.indexEpoch && config === indexConfig(this.settings);
   }
   async searchNotes(query: string, scope: RetrievalScope): Promise<QueryHit[]> {
     if (!this.settings.indexEnabled || !parseFolders(this.settings.indexIncludeFolders).length) {
@@ -396,7 +532,11 @@ export default class CobrainPlugin extends Plugin {
     const problem = this.embedConfigProblem();
     if (problem) throw new Error(problem);
     const hits = await this.retriever.retrieve(query, 12, scope);
-    return hits.filter(hit => this.app.vault.getAbstractFileByPath(hit.path) instanceof TFile);
+    return hits.filter(hit => {
+      const file = this.app.vault.getAbstractFileByPath(hit.path);
+      return file instanceof TFile && (this.settings.indexConversations || !this.indexStore.isConversation(hit.path))
+        && (Platform.isMobile || file.stat.mtime === this.store.getMtime(hit.path));
+    });
   }
   openRetrievalTest(): void { new RetrievalModal(this.app, this).open(); }
   async showIndexStatus(): Promise<void> {
@@ -409,12 +549,14 @@ export default class CobrainPlugin extends Plugin {
   }
   private scheduleReindex(file: TFile): void {
     if (!shouldIndexPath(file.path, this.settings) || this.embedConfigProblem()) return;
-    this.clearModifyTimer(file.path);
-    this.modifyTimers.set(file.path, window.setTimeout(() => {
-      this.modifyTimers.delete(file.path);
-      if (this.disposed || !shouldIndexPath(file.path, this.settings)) return;
-      void this.whenIndexReady().then(() => this.enqueueIndexOperation(() => this.indexer.onModify(file, this.indexStore)))
-        .catch(e => { this.indexer.recordFailure(file.path, e); this.reportError(e); });
+    const path = file.path, valid = this.indexGuard();
+    this.clearModifyTimer(path);
+    this.modifyTimers.set(path, window.setTimeout(() => {
+      this.modifyTimers.delete(path);
+      if (!valid() || file.path !== path) return;
+      void this.whenIndexReady().then(() => this.enqueueIndexOperation(async () => {
+        if (valid() && file.path === path) await this.indexer.onModify(file, this.indexStore);
+      })).catch(e => { this.indexer.recordFailure(path, e); this.reportError(e); });
     }, 2500));
   }
   private clearModifyTimer(path: string): void {

@@ -46,10 +46,11 @@ test("ensureCurrentOption 把当前值并入候选(不在则置顶,在则原样,
   expect(ensureCurrentOption([], "x")).toEqual(["x"]);
 });
 
-test("testChat：HTTP 200 但 content 为空判为不可用（推理模型 max_tokens:1 误报防护）", async () => {
+test("testChat：HTTP 200 但 content 为空仅能确认连通", async () => {
   mockRequestUrl.mockResolvedValue({ status: 200, json: { choices: [{ message: { content: "" } }] } } as never);
   const r = await testChat("https://x/v1", "k", "m");
   expect(r.ok).toBe(false);
+  expect(r.error).toContain("已连通");
 });
 
 test("testChat：HTTP 200 且有内容判为可用", async () => {

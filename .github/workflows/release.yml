@@ -20,7 +20,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
 
       - name: Install dependencies
@@ -47,6 +47,10 @@ jobs:
 
       - name: Test
         run: npm test -- --runInBand
+      - name: Check browser host and interactions
+        run: |
+          google-chrome --version
+          npm run test:ui
 
       - name: Package plugin
         run: zip "cobrain-${GITHUB_REF_NAME}.zip" main.js manifest.json styles.css

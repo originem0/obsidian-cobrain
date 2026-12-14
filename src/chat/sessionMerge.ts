@@ -9,7 +9,7 @@ export function parseClock(raw: unknown): Clock {
   const clock: Clock = {};
   if (!raw || typeof raw !== "object") return clock;
   for (const [device, count] of Object.entries(raw)) {
-    if (/^[a-zA-Z0-9_-]{1,100}$/.test(device) && Number.isInteger(count) && Number(count) > 0) clock[device] = Number(count);
+    if (/^[a-zA-Z0-9_-]{1,100}$/.test(device) && Number.isSafeInteger(count) && Number(count) > 0 && !(device in Object.prototype)) clock[device] = Number(count);
   }
   return clock;
 }
@@ -34,9 +34,16 @@ export function tick(clock: Clock, device: string): Clock {
   return { ...clock, [device]: (clock[device] ?? 0) + 1 };
 }
 
-const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
-const isPrefix = (short: ChatMsg[], long: ChatMsg[]): boolean =>
-  short.length <= long.length && short.every((m, i) => m.role === long[i].role && m.content === long[i].content);
+// 同步客户端可能调整 JSON 键顺序。数组有序，记录的键无序。
+export function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v, i) => same(v, b[i]));
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  return Object.keys(left).every(k => same(left[k], right[k])) && Object.keys(right).every(k => k in left || right[k] === undefined);
+}
+export const isPrefix = (short: ChatMsg[], long: ChatMsg[]): boolean =>
+  short.length <= long.length && short.every((m, i) => same(m, long[i]));
 
 // 只有一边相对基准改过时取那一边；两边改成相同的值也不算冲突。没有基准时只认两边相同。
 function choose<T>(base: T | undefined, local: T, remote: T): { value: T } | null {
@@ -67,14 +74,17 @@ export function mergeSessions(base: ChatSession | null, local: ChatSession, remo
   if (!history) return null;
   const composer = mergeDraft(base, local, remote, history);
   const materials = choose(base?.materials, local.materials, remote.materials);
-  if (composer === null || !materials) return null;
+  const title = choose(base?.title, local.title, remote.title);
+  // 恢复时无法从历史前缀推断标题的先后。默认标题可让位给已命名版本。
+  const renamed = local.title === "新对话" ? remote.title : remote.title === "新对话" ? local.title : null;
+  if (composer === null || !materials || (!title && !renamed)) return null;
   // 摘要只覆盖历史前缀，两边的摘要对较长的历史都有效，取覆盖更多的一份。
   const contextSummary = (remote.contextSummary?.coveredCount ?? -1) > (local.contextSummary?.coveredCount ?? -1)
     ? remote.contextSummary : local.contextSummary;
   const savedAt = (s: ChatSession) => s.lastSavedNote?.savedAt ?? 0;
   return {
     id: local.id,
-    title: choose(base?.title, local.title, remote.title)?.value ?? local.title,
+    title: title?.value ?? renamed!,
     createdAt: Math.min(local.createdAt, remote.createdAt),
     updatedAt: Math.max(local.updatedAt, remote.updatedAt),
     history, materials: materials.value, composer, contextSummary,

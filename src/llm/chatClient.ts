@@ -9,6 +9,11 @@ const CHAT_TIMEOUT_MS = 90_000;
 export interface ChatMsg {
   role: "system" | "user" | "assistant";
   content: string;
+  // 只保存在会话文件，构造 API 请求时剥离。
+  id?: string;
+  incomplete?: boolean;
+  task?: "ask" | "critique" | "concept";
+  materials?: Array<{ path: string; origin: string; version: string; ranges: string; kind: string }>;
 }
 
 export interface ChatCallOpts {
@@ -30,13 +35,22 @@ export class HttpError extends Error {
 // 解析 OpenAI 兼容 /chat/completions 响应，取 choices[0].message.content。
 // 抽成纯函数便于单测；缺字段抛「格式异常」，内容为空(如推理模型把预算耗在 reasoning 上、content 空)抛「空内容」。
 export function parseChatResponse(json: unknown): string {
+  if (json && typeof json === "object" && "error" in json && json.error) throw new Error("模型返回错误，回答未完成。");
   const choices = json && typeof json === "object" ? (json as Record<string, unknown>).choices : undefined;
   const choice: unknown = Array.isArray(choices) ? choices[0] : undefined;
+  if (choice && typeof choice === "object") checkFinish(choice as Record<string, unknown>);
   const message = choice && typeof choice === "object" ? (choice as Record<string, unknown>).message : undefined;
   const content = message && typeof message === "object" ? (message as Record<string, unknown>).content : undefined;
   if (typeof content !== "string") throw new Error("聊天 API 返回格式异常");
   if (!content.trim()) throw new Error("聊天 API 返回空内容");
   return content;
+}
+
+function checkFinish(choice: Record<string, unknown>): boolean {
+  const reason = choice.finish_reason;
+  if (reason == null) return false;
+  if (reason !== "stop") throw new Error(reason === "length" ? "输出达到长度上限，内容不完整。" : "模型未正常完成输出。");
+  return true;
 }
 
 // OpenAI 兼容的聊天客户端。持有 settings 引用、每次调用读最新 baseUrl/key/model，
@@ -54,15 +68,18 @@ export class ChatClient {
   ) {}
 
   async chat(messages: ChatMsg[], opts: ChatCallOpts = {}): Promise<string> {
+    if (opts.signal?.aborted) throw new DOMException("请求已停止", "AbortError");
+    const { llmBaseUrl, llmKey, llmModel } = this.settings;
+    const unchanged = () => llmBaseUrl === this.settings.llmBaseUrl && llmKey === this.settings.llmKey && llmModel === this.settings.llmModel;
     if (this.fetchImpl) {
       let deltaSeen = false;
       const onDelta = opts.onDelta
         ? (t: string) => { deltaSeen = true; opts.onDelta!(t); }
         : undefined;
       try {
-        return await this.chatViaFetch(messages, opts, onDelta);
+        return await this.chatViaFetch(messages, opts, unchanged, onDelta);
       } catch (e) {
-        if (opts.signal?.aborted) throw e; // 用户主动停止：不回退
+        if (!unchanged() || opts.signal?.aborted) throw e; // 用户主动停止：不回退
         if (e instanceof HttpError) throw e; // 端点已应答的业务错误：回退无意义
         if (deltaSeen) throw e; // 中途断流：回退会重复内容
         if (!(e instanceof TypeError)) throw e; // 解析/空内容等非网络层错误：换传输也无解
@@ -81,7 +98,7 @@ export class ChatClient {
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.settings.llmKey}` },
       body: JSON.stringify({
         model: this.settings.llmModel,
-        messages,
+        messages: messages.map(({ role, content }) => ({ role, content })),
         temperature: opts.temperature ?? 0.7,
         max_tokens: opts.maxTokens ?? 2048,
         ...(stream ? { stream: true } : {}),
@@ -89,7 +106,7 @@ export class ChatClient {
     };
   }
 
-  private async chatViaFetch(messages: ChatMsg[], opts: ChatCallOpts, onDelta?: (t: string) => void): Promise<string> {
+  private async chatViaFetch(messages: ChatMsg[], opts: ChatCallOpts, unchanged: () => boolean, onDelta?: (t: string) => void): Promise<string> {
     try {
       return await this.fetchOnce(messages, opts, !!onDelta, onDelta);
     } catch (e) {
@@ -97,7 +114,7 @@ export class ChatClient {
       if (onDelta && e instanceof HttpError && [400, 422].includes(e.status)
         && /\bstream(?:ing)?\b/i.test(e.bodyText)
         && /unsupported|not supported|not support|does not support|not allowed|unknown|unrecognized|invalid|不支持|不允许/i.test(e.bodyText)
-        && !opts.signal?.aborted) {
+        && unchanged() && !opts.signal?.aborted) {
         return await this.fetchOnce(messages, opts, false, undefined);
       }
       throw e;
@@ -112,7 +129,7 @@ export class ChatClient {
     opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
     let idleTimer: number | undefined;
     let idleTimedOut = false;
-    // 每收到一个数据块重置：连接/首包/相邻增量任何一段超过 CHAT_TIMEOUT_MS 判为断流
+    // 仅有效文本增量延长等待期限，空心跳不能无限续期。
     const armIdle = () => {
       if (idleTimer !== undefined) window.clearTimeout(idleTimer);
       idleTimer = window.setTimeout(() => { idleTimedOut = true; ctrl.abort(); }, CHAT_TIMEOUT_MS);
@@ -138,23 +155,26 @@ export class ChatClient {
       const decoder = new TextDecoder();
       const buf = new SseLineBuffer();
       let acc = "";
-      let complete = false;
+      let complete = false, finished = false;
       const consume = (payloads: string[]) => {
         for (const payload of payloads) {
           if (payload === "[DONE]") { complete = true; break; }
-          let piece = "";
-          try { piece = extractStreamDelta(JSON.parse(payload)); } catch { /* 心跳/非 JSON 行忽略 */ }
-          if (piece) { acc += piece; onDelta?.(piece); }
+          if (!payload.trim()) continue;
+          const event = JSON.parse(payload) as { error?: unknown; choices?: Record<string, unknown>[] };
+          if (event.error) throw new Error("模型返回错误，回答未完成。");
+          const piece = extractStreamDelta(event);
+          if (piece) { armIdle(); acc += piece; onDelta?.(piece); }
+          if (event.choices?.[0] && checkFinish(event.choices[0])) finished = true;
         }
       };
       try {
-        while (!complete) {
-          armIdle();
+        armIdle();
+        while (!complete && !finished) {
           const { done, value } = await reader.read();
           if (done) break;
           consume(buf.feed(decoder.decode(value, { stream: true })));
         }
-        if (!complete) {
+        if (!complete && !finished) {
           consume(buf.feed(decoder.decode()));
           consume(buf.flush());
         }
@@ -163,6 +183,7 @@ export class ChatClient {
         void reader.cancel?.().catch(() => undefined);
         reader.releaseLock?.();
       }
+      if (!complete && !finished) throw new Error("连接提前结束，回答未完成。");
       if (!acc.trim()) throw new Error("聊天 API 返回空内容");
       return acc;
     } catch (e) {

@@ -1,35 +1,62 @@
 import type { DataAdapter } from "obsidian";
 import { ChatSession, SessionInfo, normalizeSession, randomId, validSessionId } from "./session";
-import { type Clock, compareClocks, mergeClocks, mergeSessions, parseClock, tick } from "./sessionMerge";
+import { type Clock, compareClocks, mergeClocks, mergeSessions, parseClock, tick, isPrefix, same } from "./sessionMerge";
+import { fnv1a64 } from "../util/hash";
 
-// 本机快照与主文件一致后再保留这么久，用来找回同步工具按「后写覆盖」丢掉的并发写入。
-const SNAPSHOT_KEEP_MS = 14 * 24 * 60 * 60 * 1000;
-
-function contentSignature(session: ChatSession): string {
-  // 输入防抖会更新日期；仅日期变化不算未保存内容，也不能覆盖远端的新消息。
-  const { updatedAt: _updatedAt, ...content } = session;
-  return JSON.stringify(content);
+const KEEP_MS = 14 * 86400000;
+const clone = (s: ChatSession): ChatSession => JSON.parse(JSON.stringify(s)) as ChatSession;
+function equivalent(a: ChatSession, b: ChatSession, ignoreDraft = false): boolean {
+  const { updatedAt: _timeA, composer: first, ...left } = a;
+  const { updatedAt: _timeB, composer: second, ...right } = b;
+  return (ignoreDraft || first === second) && same(left, right);
 }
+type Stored = { session: ChatSession; clock: Clock; legacy: boolean };
+type Version = Stored & { disk: string | null; fallback?: boolean };
+type Row = SessionInfo & { paths?: string[]; stamp?: string; snapshot?: string; writer?: string };
+type Draft = { composer: string; clock: Clock; updatedAt: number; base: string; count: number };
+class Changed extends Error {}
 
-// 仅用于 0.6.2 留下的快照：它们没有版本向量，只能按内容判断是否已写进主文件。
-function containsSnapshot(current: ChatSession, snapshot: ChatSession): boolean {
-  if (snapshot.history.length > current.history.length) return false;
-  if (!snapshot.history.every((m, i) => m.role === current.history[i].role && m.content === current.history[i].content)) return false;
-  if (snapshot.history.length === current.history.length) return contentSignature(snapshot) === contentSignature(current);
-  return !snapshot.composer || snapshot.composer === current.composer
-    || current.history.slice(snapshot.history.length).some(m => m.role === "user" && m.content === snapshot.composer.trim());
+// 旧格式缺字段可以补默认值，已存在的消息或材料不能在校验时被悄悄丢弃。
+function parseFile(text: string | null, id: string): Stored | null {
+  if (!text) return null;
+  try {
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    const s = normalizeSession(raw);
+    if (!s || s.id !== id || !Array.isArray(raw.history) || s.history.length !== raw.history.length) return null;
+    if (raw.materials !== undefined && (!Array.isArray(raw.materials) || raw.materials.length !== s.materials.length)) return null;
+    if (raw.sources !== undefined && (!Array.isArray(raw.sources) || raw.sources.length !== s.sources.length)) return null;
+    if (raw.composer !== undefined && typeof raw.composer !== "string") return null;
+    if (raw.title !== undefined && raw.title !== s.title) return null;
+    if (raw.contextSummary != null && !s.contextSummary) return null;
+    if (raw.lastMermaid != null && !s.lastMermaid && raw.lastMermaid !== "") return null;
+    if (raw.lastSavedNote != null && !s.lastSavedNote) return null;
+    for (const [i, m] of s.history.entries()) {
+      const input = raw.history[i] as Record<string, unknown>;
+      if (["materials", "task", "id"].some(key => key in input && !same(input[key], m[key as keyof typeof m]))) return null;
+    }
+    const clock = parseClock(raw.clock);
+    if ("clock" in raw && (!raw.clock || Array.isArray(raw.clock) || typeof raw.clock !== "object" || Object.keys(raw.clock).length !== Object.keys(clock).length)) return null;
+    return { session: s, clock, legacy: !("clock" in raw) };
+  } catch { return null; }
 }
-
-const clone = (session: ChatSession): ChatSession => JSON.parse(JSON.stringify(session)) as ChatSession;
-
-interface StoredSession { session: ChatSession; clock: Clock; legacy: boolean }
+function combine(base: Stored, local: ChatSession, remote: Stored): ChatSession | null {
+  const order = remote.legacy ? "concurrent" : compareClocks(base.clock, remote.clock);
+  // 后继也必须包含全部已确认的消息。丢失前缀时不能仅凭时间或计数替换。
+  if (order === "before" && isPrefix(base.session.history, remote.session.history)) {
+    return equivalent(local, base.session) ? remote.session : mergeSessions(base.session, local, remote.session);
+  }
+  if (order === "after" && isPrefix(remote.session.history, base.session.history)) return local;
+  if (equivalent(base.session, remote.session)) return local;
+  return mergeSessions(null, local, remote.session);
+}
 
 export class SessionStore {
-  private infos = new Map<string, SessionInfo>();
+  private infos = new Map<string, Row>();
   private cache = new Map<string, ChatSession>();
+  private versions = new Map<string, Version>();
   private deleted = new Set<string>();
-  // 本机上次读到或写入的磁盘版本，作为三方合并的基准。
-  private versions = new Map<string, { disk: string | null; content: string; clock: Clock }>();
+  private verified = new Map<string, string>();
+  private dirtyIndex = new Set<string>();
   private queue: Promise<void> = Promise.resolve();
   private pending: Promise<void> = Promise.resolve();
   readonly warnings: string[] = [];
@@ -37,287 +64,490 @@ export class SessionStore {
   constructor(
     private adapter: DataAdapter, private dir: string, private onWarning?: (message: string) => void,
     private onChanged?: (session: ChatSession, previousId: string) => void,
-    // 快照只由写下它的设备判断是否丢失，标识需要跨重启保持不变，见 main.ts。
     private deviceId = randomId("device"),
   ) {}
   private warn(message: string): void { this.warnings.push(message); this.onWarning?.(message); }
+  private path(id: string): string {
+    if (!validSessionId(id) || id === "index") throw new Error("会话标识无效。");
+    return `${this.dir}/${id}.json`;
+  }
+  private snapshot(id: string): string { return `${this.dir}/recovery/${id}.${this.deviceId}.json`; }
+  private marker(id: string): string { return `${this.dir}/${id}.deleted`; }
+  private async readText(p: string): Promise<string | null> {
+    return await this.adapter.exists(p) ? this.adapter.read(p) : null;
+  }
+  private async stamp(path: string): Promise<string | undefined> {
+    const st = await this.adapter.stat?.(path);
+    return st ? `${st.mtime}/${st.size}` : undefined;
+  }
+  private async files(folder: string): Promise<string[]> {
+    return await this.adapter.exists(folder) ? (await this.adapter.list(folder)).files : [];
+  }
+  private info(s: ChatSession): Row {
+    return { id: s.id, title: s.title, createdAt: s.createdAt, updatedAt: s.updatedAt,
+      paths: [...new Set([...s.materials.map(m => m.path), ...s.sources])] };
+  }
+  private remember(s: ChatSession): void {
+    this.cache.set(s.id, s);
+    this.infos.set(s.id, { ...this.infos.get(s.id), ...this.info(s) });
+  }
+  private forget(id: string): void {
+    this.cache.delete(id); this.versions.delete(id); this.infos.delete(id);
+  }
+  // 只淘汰已经持久化、且没有面板或待保存任务持有的对象。
+  release(id: string): void {
+    const s = this.cache.get(id), base = this.versions.get(id);
+    if (s && base && !this.dirtyIndex.has(id) && equivalent(s, base.session)) {
+      this.cache.delete(id); this.versions.delete(id);
+    }
+  }
+  referencing(path: string): string[] {
+    return [...this.infos.values()].filter(row => {
+      const s = this.cache.get(row.id);
+      const paths = s ? this.info(s).paths : row.paths;
+      return !paths || paths.some(p => p === path || p.startsWith(path + "/"));
+    }).map(row => row.id);
+  }
+  list(): SessionInfo[] { return [...this.infos.values()].sort((a, b) => b.updatedAt - a.updatedAt); }
+  has(id: string): boolean { return this.infos.has(id); }
 
   async init(): Promise<void> {
     if (!await this.adapter.exists(this.dir)) await this.adapter.mkdir(this.dir);
-    await this.refresh();
-    await this.restoreRecovery();
-  }
-
-  async refresh(): Promise<void> {
-    await this.queue;
-    for (const info of await this.readIndex()) this.infos.set(info.id, info);
-    const files = (await this.adapter.list(this.dir)).files;
-    const ids = new Set(files.map(f => f.split("/").pop() ?? "")
-      .filter(f => !/^index\.json(?:\.bak)?$/.test(f) && /\.json(?:\.bak)?$/.test(f))
-      .map(f => f.replace(/\.json(?:\.bak)?$/, "")).filter(validSessionId));
-    for (const id of this.infos.keys()) if (!ids.has(id)) this.infos.delete(id);
-    // 会话先写、目录后写；恢复中断在两次写入之间的新会话，索引损坏时也可从原文件重建目录。
-    for (const id of ids) {
-      if (this.infos.has(id)) continue;
-      try { this.remember(await this.read(id)); }
-      catch { this.warn(`会话 ${id} 暂时无法读取，原文件已保留。`); }
+    await this.refresh(true);
+    const recovery = await this.files(this.dir + "/recovery").catch(() => {
+      this.warn("无法读取恢复目录，打开会话时会再次核对。"); return [];
+    });
+    for (const path of recovery) {
+      const name = /\/([\w-]{1,100})\.([\w-]{1,100})\.json$/.exec(path);
+      if (!name) continue;
+      const [, id, writer] = name;
+      try {
+        const row = this.infos.get(id);
+        if (row?.writer === writer && row.snapshot && row.stamp && Date.now() - row.updatedAt < KEEP_MS
+          && row.snapshot === await this.stamp(path) && row.stamp === await this.stamp(this.path(id))) continue;
+        const hash = this.verified.get(id);
+        if (row && hash && Date.now() - row.updatedAt < KEEP_MS && fnv1a64(await this.adapter.read(path)) === hash) continue;
+        await this.recover(path, id, writer);
+      } catch { this.warn(`会话 ${id} 暂时无法恢复，已保留原文件和快照。`); }
     }
+    this.verified.clear();
+  }
+  refresh(initial = false): Promise<void> {
+    return this.enqueue(async () => {
+      const rows = new Map((await this.readIndex()).map(row => [row.id, row]));
+      const files = await this.files(this.dir);
+      const ids = new Set<string>();
+      const removed = new Set<string>();
+      for (const p of files) {
+        const m = /^([\w-]{1,100})\.(json(?:\.bak)?|deleted)$/.exec(p.split("/").pop() ?? "");
+        if (m && m[1] !== "index") (m[2] === "deleted" ? removed : ids).add(m[1]);
+      }
+      for (const id of this.infos.keys()) if (!ids.has(id) || removed.has(id)) this.infos.delete(id);
+      // 没有可靠时间戳的适配器仍要读取主文件，分批让出主线程。
+      let scanned = 0;
+      for (const id of ids) {
+        if (++scanned % 32 === 0 && typeof window !== "undefined") await new Promise<void>(resolve => window.setTimeout(resolve, 0));
+        if (removed.has(id) || this.deleted.has(id)) continue;
+        try {
+          const row = rows.get(id), stamp = await this.stamp(this.path(id));
+          if (row?.paths && stamp && stamp === row.stamp) { this.infos.set(id, row); continue; }
+          const file = await this.readPrimary(id);
+          if (initial && file.disk && !file.fallback) this.verified.set(id, fnv1a64(file.disk));
+          this.infos.set(id, { ...this.info(file.session), stamp });
+        } catch { this.warn(`会话 ${id} 暂时无法读取，原文件已保留。`); }
+      }
+    });
   }
 
-  list(): SessionInfo[] { return [...this.infos.values()].sort((a, b) => b.updatedAt - a.updatedAt); }
-  has(id: string): boolean { return this.infos.has(id); }
-  async get(id: string): Promise<ChatSession> {
-    if (this.deleted.has(id)) throw new Error("这段会话已删除。");
-    const cached = this.cache.get(id);
-    if (cached) { await this.reconcile(cached); return cached; }
-    const session = await this.read(id);
-    this.remember(session);
-    return session;
-  }
-  // 把其它设备的更新接进内存中的会话，不写盘；本机未保存的改动保留，下一次保存时一并写入。
-  // 无法自动合并时保持原样，交给下一次保存另存副本。
-  reconcile(session: ChatSession): Promise<void> {
+  // 首次读取也排队，两个恢复中的面板只能拿到同一个可写对象。
+  get(id: string): Promise<ChatSession> {
     return this.enqueue(async () => {
-      const id = session.id, version = this.versions.get(id);
-      if (!version || this.deleted.has(id)) return;
-      const disk = await this.readText(this.path(id));
-      if (disk === version.disk || disk === null) return;
-      const remote = this.parseFile(disk, id);
-      const next = remote && this.combine(clone(session), remote.session, version);
-      if (!remote || !next) return;
-      this.versions.set(id, { disk, content: contentSignature(remote.session), clock: remote.clock });
-      this.apply(session, next, id);
-    });
-  }
-  save(session: ChatSession): Promise<void> {
-    if (!validSessionId(session.id)) return Promise.reject(new Error("会话标识无效。"));
-    if (this.deleted.has(session.id)) return Promise.reject(new Error("这段会话已删除。"));
-    this.remember(session);
-    return this.enqueue(async () => {
-      // 排在前面的保存可能已把会话分流到新标识，按执行时的标识写入。
-      const id = session.id;
-      if (this.deleted.has(id)) return;
-      const disk = await this.readText(this.path(id));
-      // 从这里到开始写入之间没有等待：读取的就是要写入的状态，期间的输入不会被覆盖。
-      const local = clone(session);
-      const version = this.versions.get(id);
-      if (version ? disk === version.disk : disk === null) {
-        await this.writeSession(local, tick(version?.clock ?? {}, this.deviceId));
-        await this.saveIndex(this.info(local));
-        return;
+      this.path(id);
+      if (this.deleted.has(id) || await this.adapter.exists(this.marker(id))) throw new Error("这段会话已删除。");
+      const cached = this.cache.get(id);
+      if (cached) {
+        if (!this.versions.get(id)?.fallback && !await this.sync(cached) && cached.id === id) throw new Error("这段会话已删除。");
+        return cached;
       }
-      const remote = this.parseFile(disk, id);
-      const next = remote && version ? this.combine(local, remote.session, version) : null;
-      if (!remote || !version || !next) { await this.fork(session, local, id, remote, disk); return; }
-      this.apply(session, next, id);
-      if (contentSignature(next) === contentSignature(remote.session)) {
-        // 本机的改动都已在磁盘版本里，接上即可，不必再写。
-        this.versions.set(id, { disk, content: contentSignature(remote.session), clock: remote.clock });
-        return;
-      }
-      await this.writeSession(next, tick(mergeClocks(version.clock, remote.clock), this.deviceId));
-      await this.saveIndex(this.info(next));
-    });
-  }
-  delete(id: string): Promise<void> {
-    if (!validSessionId(id)) return Promise.reject(new Error("会话标识无效。"));
-    this.deleted.add(id);
-    return this.enqueue(async () => {
-      const version = this.versions.get(id);
-      if (version && await this.readText(this.path(id)) !== version.disk) {
-        throw new Error("会话已在其它设备更新，请重新打开后再删除。");
-      }
-      // 用户确认删除后才移除文件；后台迟到的保存不能重建已经删除的会话。
-      for (const path of [this.path(id), `${this.path(id)}.bak`]) {
-        if (await this.adapter.exists(path)) await this.adapter.remove(path);
-      }
-      this.infos.delete(id);
-      this.cache.delete(id);
-      this.versions.delete(id);
-      const recovery = `${this.dir}/recovery`;
-      if (await this.adapter.exists(recovery)) {
-        for (const path of (await this.adapter.list(recovery)).files) {
-          if (path.split("/").pop()?.startsWith(`${id}.`)) await this.adapter.remove(path);
+      // 面板释放后也可能发生回滚。重新打开时先核对本机快照，避免下一次写入覆盖最后一份答案。
+      const own = this.snapshot(id);
+      if (await this.adapter.exists(own)) {
+        try { await this.recover(own, id, this.deviceId); }
+        catch {
+          this.warn("暂时无法核对本机快照，已保留原件。编辑时会另存副本。");
+          const fallback = await this.readPrimary(id);
+          const live = clone(fallback.session);
+          this.versions.set(id, { ...fallback, fallback: true }); this.remember(live);
+          return live;
         }
       }
+      const version = await this.withDrafts(id, await this.readPrimary(id));
+      const live = clone(version.session);
+      this.versions.set(id, version);
+      this.remember(live);
+      return live;
+    });
+  }
+  reconcile(s: ChatSession): Promise<boolean> {
+    return this.enqueue(() => this.sync(s));
+  }
+  private async sync(s: ChatSession): Promise<boolean> {
+    const id = s.id, version = this.versions.get(id);
+    if (!version) return this.cache.get(id) === s && !this.deleted.has(id);
+    if (version.fallback) return false;
+    if (this.cache.get(id) !== s) throw new Error("会话已重新打开，请刷新后重试。");
+    if (await this.adapter.exists(this.marker(id)) || !await this.adapter.exists(this.path(id))) {
+      if (!equivalent(s, version.session)) await this.fork(s, clone(s), null);
+      else this.infos.delete(id);
+      return false;
+    }
+    const primary = await this.readPrimary(id);
+    if (primary.fallback) throw new Error("主文件暂时不可用，请先导出备份。");
+    const remote = await this.withDrafts(id, primary, version);
+    if (remote.disk === version.disk && compareClocks(remote.clock, version.clock) === "equal"
+      && equivalent(remote.session, version.session)) return true;
+    const next = combine(version, clone(s), remote);
+    if (!next) { await this.fork(s, clone(s), remote); return false; }
+    const order = compareClocks(version.clock, remote.clock);
+    if (order === "after" || order === "concurrent" || !isPrefix(version.session.history, remote.session.history) || (order === "equal" && !equivalent(version.session, remote.session))) {
+      // 回滚和并发不能挪低基准。先持久化两边的并集再允许新的操作。
+      await this.persist(s, false);
+      return s.id === id;
+    }
+    this.versions.set(id, remote);
+    this.apply(s, next);
+    return true;
+  }
+  private apply(s: ChatSession, next: ChatSession): void {
+    const changed = !equivalent(s, next);
+    s.updatedAt = next.updatedAt;
+    if (changed) Object.assign(s, clone(next));
+    this.remember(s);
+    if (changed) this.onChanged?.(s, s.id);
+  }
+  save(s: ChatSession, draftOnly = false): Promise<void> {
+    if (!validSessionId(s.id) || s.id === "index") return Promise.reject(new Error("会话标识无效。"));
+    if (this.deleted.has(s.id)) return Promise.reject(new Error("这段会话已删除。"));
+    return this.enqueue(() => this.persist(s, draftOnly));
+  }
+  private async persist(s: ChatSession, draftOnly: boolean): Promise<void> {
+    const id = s.id;
+    if (this.deleted.has(id)) throw new Error("这段会话已删除。");
+    const owner = this.cache.get(id);
+    if (owner && owner !== s) throw new Error("旧面板不能覆盖已打开的会话。");
+    const version = this.versions.get(id);
+    if (!owner && this.infos.has(id)) throw new Error("请重新打开这段会话后保存。");
+    if (!owner) this.remember(s);
+    if (version?.fallback) {
+      if (!equivalent(s, version.session)) await this.fork(s, clone(s), version);
+      return;
+    }
+    // 草稿文件只包含本设备的输入。主文件未变时无需再读、解析或复制长历史。
+    if (version && !this.dirtyIndex.has(id) && (draftOnly || (version.disk?.length ?? 0) >= 65536)
+      && this.infos.get(id)?.stamp && !await this.adapter.exists(this.marker(id))
+      && this.infos.get(id)?.stamp === await this.stamp(this.path(id))) {
+      const remote = await this.withDrafts(id, version);
+      if (same(remote.clock, version.clock) && equivalent(s, version.session, true)) {
+        if (s.composer !== version.session.composer) await this.writeDraft(s, tick(version.clock, this.deviceId), version);
+        return;
+      }
+    }
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const deleted = await this.adapter.exists(this.marker(id));
+      const disk = deleted ? null : await this.readText(this.path(id));
+      if (deleted || (version && disk === null && version.disk !== null)) {
+        if (version && equivalent(s, version.session)) { this.forget(id); return; }
+        await this.fork(s, clone(s), null); return;
+      }
+      const parsed = parseFile(disk, id);
+      if (disk !== null && !parsed) {
+        this.warn("主文件损坏，保留原件，另存可读内容。");
+        await this.fork(s, clone(s), null); return;
+      }
+      const remote = parsed ? await this.withDrafts(id, { ...parsed, disk }, version) : null;
+      const local = clone(s);
+      const next = remote ? (version ? combine(version, local, remote) : null) : local;
+      if (!next) { await this.fork(s, local, remote); return; }
+      if (remote && version && compareClocks(version.clock, remote.clock) === "equal"
+        && !equivalent(version.session, remote.session)) this.warn("同一版本出现不同内容，已重新核对历史。");
+      const clock = mergeClocks(version?.clock ?? {}, remote?.clock ?? {});
+      const contained = remote && compareClocks(clock, remote.clock) === "equal";
+      if (remote && contained && equivalent(next, remote.session)) {
+        this.versions.set(id, remote); this.apply(s, next);
+        if (this.dirtyIndex.has(id)) await this.saveIndex(this.info(next));
+        return;
+      }
+      if (remote) next.updatedAt = Math.max(Date.now(), next.updatedAt);
+      const updated = tick(clock, this.deviceId);
+      let wrotePrimary = false;
+      try {
+        if (remote && contained && (draftOnly || (disk?.length ?? 0) >= 65536) && equivalent(next, remote.session, true)) {
+          await this.writeDraft(next, updated, remote);
+        } else {
+          await this.writeSession(next, updated, disk);
+          wrotePrimary = true;
+        }
+      } catch (e) {
+        if (e instanceof Changed) continue;
+        throw e;
+      }
+      // 写盘期间的逐键输入仍在活对象中。仅把磁盘合并所得字段接回去。
+      const live = equivalent(s, local) ? next : mergeSessions(local, s, next);
+      if (live) this.apply(s, live);
+      else { await this.fork(s, clone(s), this.versions.get(id)!); return; }
+      if (wrotePrimary) await this.saveIndex(this.info(next));
+      return;
+    }
+    throw new Error("会话正在同步，请稍后重试。");
+  }
+
+  private async readPrimary(id: string): Promise<Version> {
+    const path = this.path(id);
+    let disk: string | null = null;
+    try {
+      disk = await this.readText(path);
+      const file = parseFile(disk, id);
+      if (file) return { ...file, disk };
+    } catch { /* 读取异常只允许使用备份，不覆盖无法读取的主文件。 */ }
+    const bak = parseFile(await this.readText(path + ".bak"), id);
+    if (!bak) throw new Error("会话文件无法读取，原文件已保留。");
+    this.warn(`会话「${bak.session.title}」已从备份恢复。`);
+    return { ...bak, disk, fallback: true };
+  }
+
+  private async drafts(id: string): Promise<string[]> {
+    return (await this.files(this.dir + "/drafts")).filter(p => p.split("/").pop()?.startsWith(id + ".") && p.endsWith(".json"));
+  }
+  private async withDrafts(id: string, primary: Version, known?: Version): Promise<Version> {
+    const entries: { path: string; draft: Draft }[] = [];
+    for (const path of await this.drafts(id)) {
+      try {
+        const d = JSON.parse(await this.adapter.read(path)) as Draft;
+        if (typeof d.composer !== "string" || !Number.isFinite(d.updatedAt) || !Number.isInteger(d.count)
+          || typeof d.base !== "string" || !Object.keys(parseClock(d.clock)).length) throw new Error();
+        entries.push({ path, draft: { ...d, clock: parseClock(d.clock) } });
+      } catch { throw new Error("草稿暂时无法读取，已保留原文件。"); }
+    }
+    // 固定处理顺序，避免设备因目录枚举顺序不同分别采纳自己的草稿。
+    entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    let current = primary;
+    for (const { draft, path } of entries) {
+      const order = compareClocks(draft.clock, current.clock);
+      if (order === "before" || order === "equal") continue;
+      if (entries.some(other => compareClocks(other.draft.clock, draft.clock) === "after")) continue;
+      // 主文件回滚时，已确认的草稿仍在本机基准里。不能把它的版本号借给旧历史。
+      if (known && !primary.legacy && compareClocks(known.clock, primary.clock) === "after"
+        && ["before", "equal"].includes(compareClocks(draft.clock, known.clock))
+        && draft.count <= known.session.history.length && isPrefix(primary.session.history, known.session.history)
+        && primary.disk !== known.disk) continue;
+      if (draft.count > current.session.history.length) {
+        if (path.endsWith("." + this.deviceId + ".json")) throw new Error("草稿对应的历史尚未同步完成，已保留草稿。");
+        continue;
+      }
+      const pending = draft.composer.trim();
+      const sent = pending && current.session.history.slice(draft.count).some(m => m.role === "user" && m.content === pending);
+      if (order === "concurrent" && draft.base !== fnv1a64(current.session.composer)
+        && current.session.composer && current.session.composer !== draft.composer && !sent) {
+        if (path.endsWith("." + this.deviceId + ".json")) {
+          await this.keepRecoveryCopy({ ...current.session, composer: draft.composer });
+          await this.adapter.remove(path);
+        }
+        continue;
+      }
+      current = { ...current, clock: mergeClocks(current.clock, draft.clock),
+        session: { ...current.session, composer: sent ? current.session.composer : draft.composer,
+          updatedAt: Math.max(current.session.updatedAt, draft.updatedAt) } };
+    }
+    return current;
+  }
+  private async writeDraft(s: ChatSession, clock: Clock, remote: Version): Promise<void> {
+    const dir = this.dir + "/drafts";
+    const path = `${dir}/${s.id}.${this.deviceId}.json`;
+    const draft: Draft = { composer: s.composer, clock, updatedAt: s.updatedAt,
+      base: fnv1a64(remote.session.composer), count: remote.session.history.length };
+    if (!await this.adapter.exists(dir)) await this.adapter.mkdir(dir);
+    await this.adapter.write(path, JSON.stringify(draft));
+    this.versions.set(s.id, { ...remote, session: { ...remote.session, composer: draft.composer, updatedAt: draft.updatedAt }, clock });
+  }
+  private async writeSession(s: ChatSession, clock: Clock, expected: string | null): Promise<void> {
+    const path = this.path(s.id), text = JSON.stringify({ ...s, clock });
+    const recovery = this.dir + "/recovery";
+    if (!await this.adapter.exists(recovery)) await this.adapter.mkdir(recovery);
+    await this.adapter.write(this.snapshot(s.id), text);
+    if (await this.readText(path) !== expected || await this.adapter.exists(this.marker(s.id))) throw new Changed();
+    if (expected && parseFile(expected, s.id)) await this.adapter.write(path + ".bak", expected);
+    // process 对同一本地文件提供原子比较写入。外部同步仍需设备独立快照。
+    if (expected !== null && typeof this.adapter.process === "function") {
+      await this.adapter.process(path, previous => {
+        if (previous !== expected) throw new Changed();
+        return text;
+      });
+    } else {
+      if (await this.readText(path) !== expected) throw new Changed();
+      await this.adapter.write(path, text);
+    }
+    this.versions.set(s.id, { disk: text, session: clone(s), clock, legacy: false });
+    this.dirtyIndex.add(s.id);
+  }
+  private async fork(s: ChatSession, local: ChatSession, remote: Version | null): Promise<void> {
+    const oldId = local.id, id = randomId("chat");
+    const title = local.title.replace(/ · 同步副本$/, "") + " · 同步副本";
+    const saved = { ...local, id, title };
+    await this.writeSession(saved, tick({}, this.deviceId), null);
+    this.forget(oldId);
+    if (remote) this.infos.set(oldId, this.info(remote.session));
+    s.id = id;
+    if (s.title === local.title) s.title = title;
+    this.remember(s); this.onChanged?.(s, oldId);
+    const own = this.snapshot(oldId);
+    if (remote && !remote.fallback && await this.adapter.exists(own)) await this.adapter.remove(own);
+    const draft = this.dir + "/drafts/" + oldId + "." + this.deviceId + ".json";
+    if (await this.adapter.exists(draft)) {
+      const previous = JSON.parse(await this.adapter.read(draft)) as Draft;
+      if (previous.composer === local.composer) await this.adapter.remove(draft);
+    }
+    await this.saveIndex(this.info(saved));
+    if (!equivalent(s, saved)) await this.persist(s, false);
+    this.warn(`会话「${local.title}」存在同步冲突，本机内容已保存为「${title}」。`);
+  }
+  delete(id: string): Promise<void> {
+    if (!validSessionId(id) || id === "index") return Promise.reject(new Error("会话标识无效。"));
+    this.deleted.add(id);
+    return this.enqueue(async () => {
+      const p = this.path(id);
+      const version = this.versions.get(id), disk = await this.readText(p);
+      if (version && (version.fallback || disk !== version.disk)) throw new Error("会话已在其它设备更新，请重新打开后再删除。");
+      const main = parseFile(disk, id);
+      if (!main) throw new Error("主文件不可读，已停止删除。");
+      const clock = version?.clock ?? main.clock;
+      if (version && !isPrefix(version.session.history, main.session.history)) throw new Error("主文件缺少历史记录，已停止删除。");
+      const purge = new Map<string, string>();
+      for (const path of await this.files(this.dir + "/recovery")) {
+        if (!path.split("/").pop()?.startsWith(id + ".")) continue;
+        const text = await this.readText(path);
+        const other = parseFile(text, id);
+        if (!other) continue;
+        const order = compareClocks(clock, other.clock);
+        if ((order === "after" && isPrefix(other.session.history, main.session.history))
+          || equivalent(other.session, main.session)) purge.set(path, text!);
+        else this.warn("已保留尚未合并的设备快照，写入设备下次启动时可恢复。");
+      }
+      for (const path of await this.drafts(id)) {
+        const text = await this.adapter.read(path);
+        const d = JSON.parse(text) as Draft;
+        if (["after", "equal"].includes(compareClocks(clock, parseClock(d.clock)))) purge.set(path, text);
+        else throw new Error("草稿已在其它设备更新，请重新打开后再删除。");
+      }
+      if (await this.readText(p) !== disk) throw new Error("会话已在其它设备更新，请重新打开后再删除。");
+      await this.adapter.write(this.marker(id), JSON.stringify({ clock: tick(clock, this.deviceId), at: Date.now() }));
+      // 同步可以在删除标记落盘期间送达。仅移除我们核对过的版本。
+      purge.set(p, disk!);
+      for (const [path, expected] of purge) {
+        const now = await this.readText(path);
+        if (now === expected) await this.adapter.remove(path);
+        else if (now !== null) {
+          const arrived = parseFile(now, id);
+          if (arrived) await this.keepRecoveryCopy(arrived.session);
+          else this.warn("删除期间收到新的草稿，已保留其独立文件。");
+        }
+      }
+      if (await this.adapter.exists(p + ".bak")) await this.adapter.remove(p + ".bak");
+      this.forget(id);
       await this.saveIndex(undefined, id);
     }).catch(e => { this.deleted.delete(id); throw e; });
   }
-  flush(): Promise<void> { return this.pending; }
-
-  private info(s: ChatSession): SessionInfo {
-    return { id: s.id, title: s.title, createdAt: s.createdAt, updatedAt: s.updatedAt };
+  private async recover(path: string, id: string, writer: string): Promise<void> {
+    const snap = parseFile(await this.readText(path), id);
+    if (!snap) { this.warn(`快照 ${id} 无法解析，已保留。`); return; }
+    const removed = await this.readText(this.marker(id));
+    if (removed) {
+      const marker = JSON.parse(removed) as { clock: Clock };
+      if (compareClocks(snap.clock, parseClock(marker.clock)) === "before") return;
+      if (writer === this.deviceId && compareClocks(snap.clock, marker.clock) !== "equal") {
+        await this.keepRecoveryCopy(snap.session); await this.adapter.remove(path);
+      }
+      return;
+    }
+    const disk = await this.readText(this.path(id));
+    const main = parseFile(disk, id);
+    if (snap.legacy) {
+      const contained = main && isPrefix(snap.session.history, main.session.history)
+        && (equivalent(main.session, snap.session) || (main.session.history.length > snap.session.history.length
+          && (!snap.session.composer || main.session.composer === snap.session.composer
+            || main.session.history.slice(snap.session.history.length).some(m => m.role === "user" && m.content === snap.session.composer.trim()))));
+      if (!contained) await this.keepRecoveryCopy(snap.session);
+      await this.adapter.remove(path); return;
+    }
+    const order = !main || main.legacy ? "concurrent" : compareClocks(snap.clock, main.clock);
+    if (main && order === "before" && isPrefix(snap.session.history, main.session.history)) {
+      await this.adapter.remove(path); return;
+    }
+    if (main && order === "equal" && equivalent(main.session, snap.session)) {
+      if (Date.now() - snap.session.updatedAt > KEEP_MS) await this.adapter.remove(path);
+      return;
+    }
+    if (writer !== this.deviceId) return;
+    if (order === "equal") this.warn("同一版本出现不同内容，已核对本机快照并保留冲突。");
+    const next = main ? combine(snap, snap.session, main) : disk === null ? null : snap.session;
+    if (main && next && equivalent(next, main.session) && order !== "after") {
+      await this.adapter.remove(path); return;
+    }
+    if (!next) {
+      await this.keepRecoveryCopy(snap.session); await this.adapter.remove(path); return;
+    }
+    // 先接回独立草稿。直接递增快照版本可能恰好追平草稿，令它在下次打开时被跳过。
+    const restored = await this.withDrafts(id, { session: next, disk, legacy: false,
+      clock: mergeClocks(snap.clock, main?.clock ?? {}) });
+    const clock = tick(restored.clock, this.deviceId);
+    if (!main) this.warn(`会话「${next.title}」已从备份恢复，保留上一次有效备份。`);
+    await this.writeSession(restored.session, clock, disk);
+    await this.saveIndex(this.info(restored.session)); this.versions.delete(id);
   }
-  private remember(s: ChatSession): void { this.cache.set(s.id, s); this.infos.set(s.id, this.info(s)); }
-  private path(id: string): string {
-    if (!validSessionId(id)) throw new Error("会话标识无效。");
-    return `${this.dir}/${id}.json`;
+  private async keepRecoveryCopy(s: ChatSession): Promise<void> {
+    const fork = { ...s, id: randomId("chat"), title: s.title + " · 恢复副本" };
+    await this.writeSession(fork, tick({}, this.deviceId), null);
+    await this.saveIndex(this.info(fork)); this.versions.delete(fork.id);
+    this.warn(`未合并的记录已保存为「${fork.title}」。`);
   }
-  private snapshotPath(id: string): string { return `${this.dir}/recovery/${id}.${this.deviceId}.json`; }
-  // 本机没有改动时直接采用磁盘版本，否则以上次读写的版本为基准做三方合并。
-  private combine(local: ChatSession, remote: ChatSession, version: { disk: string | null; content: string }): ChatSession | null {
-    if (contentSignature(local) === version.content) return remote;
-    return mergeSessions(this.parseFile(version.disk, local.id)?.session ?? null, local, remote);
-  }
-  private apply(session: ChatSession, next: ChatSession, previousId: string): void {
-    const changed = contentSignature(session) !== contentSignature(next);
-    Object.assign(session, clone(next));
-    this.remember(session);
-    if (changed) this.onChanged?.(session, previousId);
-  }
-  // 两边的改动无法自动合并：本机内容另存为副本，原会话保留磁盘上的版本，双方都不丢。
-  private async fork(session: ChatSession, local: ChatSession, id: string, remote: StoredSession | null, disk: string | null): Promise<void> {
-    const fork = { ...local, id: randomId("chat"), title: `${local.title.replace(/ · 同步副本$/, "")} · 同步副本` };
-    await this.writeSession(fork, tick({}, this.deviceId));
-    const own = this.snapshotPath(id);
-    if (await this.adapter.exists(own)) await this.adapter.remove(own);
-    if (remote) {
-      this.cache.set(id, remote.session); this.infos.set(id, this.info(remote.session));
-      this.versions.set(id, { disk, content: contentSignature(remote.session), clock: remote.clock });
-    } else { this.cache.delete(id); this.infos.delete(id); this.versions.delete(id); }
-    // 只改身份信息；入队之后新输入的草稿仍属于这个活的会话对象。
-    session.id = fork.id; session.title = fork.title;
-    this.remember(session);
-    this.onChanged?.(session, id);
-    await this.saveIndex(this.info(fork));
-    this.warn(`会话「${local.title}」在其它设备有无法自动合并的改动。本机内容已保存为「${fork.title}」，双方记录均保留。`);
-  }
-  private async read(id: string): Promise<ChatSession> {
-    const path = this.path(id);
-    const primary = await this.readText(path);
-    for (const candidate of [path, `${path}.bak`]) {
+  private async readIndex(): Promise<Row[]> {
+    for (const suffix of ["", ".bak"]) {
       try {
-        const file = this.parseFile(candidate === path ? primary : await this.readText(candidate), id);
-        if (file) {
-          this.versions.set(id, { disk: primary, content: contentSignature(file.session), clock: file.clock });
-          if (candidate !== path) this.warn(`会话「${file.session.title}」已从备份恢复。`);
-          return file.session;
+        const raw: unknown = JSON.parse(await this.readText(this.dir + "/index.json" + suffix) ?? "null");
+        if (!Array.isArray(raw)) continue;
+        const rows: Row[] = [];
+        for (const value of raw as unknown[]) {
+          if (!value || typeof value !== "object") continue;
+          const r = value as Row;
+          if (!validSessionId(r.id) || typeof r.title !== "string" || !Number.isFinite(r.updatedAt) || !Number.isFinite(r.createdAt)) continue;
+          rows.push({ id: r.id, title: r.title, createdAt: r.createdAt, updatedAt: r.updatedAt,
+            paths: Array.isArray(r.paths) && r.paths.every(p => typeof p === "string") ? r.paths : undefined,
+            stamp: r.stamp, snapshot: r.snapshot, writer: r.writer });
         }
-      } catch { /* 保留损坏原文件，继续尝试上一次成功写入的备份。 */ }
+        if (rows.length === raw.length) return rows;
+      } catch { /* 损坏的目录可由会话文件重建。 */ }
     }
-    throw new Error("会话文件无法读取，原文件已保留。");
+    return [];
   }
-  private async readText(path: string): Promise<string | null> {
-    return await this.adapter.exists(path) ? this.adapter.read(path) : null;
-  }
-  private parseFile(text: string | null, id?: string): StoredSession | null {
-    if (text === null) return null;
-    try {
-      const raw: unknown = JSON.parse(text);
-      const session = normalizeSession(raw);
-      if (!session || (id && session.id !== id)) return null;
-      const fields = raw as Record<string, unknown>;
-      return { session, clock: parseClock(fields.clock), legacy: !("clock" in fields) };
-    } catch { return null; }
-  }
-  private async writeSession(snapshot: ChatSession, clock: Clock): Promise<void> {
-    const text = JSON.stringify({ ...snapshot, clock });
-    const recovery = `${this.dir}/recovery`;
-    if (!await this.adapter.exists(recovery)) await this.adapter.mkdir(recovery);
-    // Adapter 没有跨设备的原子比较并写入。每台设备先留一份自己的快照：写入中断，
-    // 或同步工具按「后写覆盖」丢掉这次写入时，本机重启后据此找回。
-    await this.adapter.write(this.snapshotPath(snapshot.id), text);
-    await this.writeRecoverable(this.path(snapshot.id), text);
-    this.versions.set(snapshot.id, { disk: text, content: contentSignature(snapshot), clock });
-  }
-  private async saveIndex(changed?: SessionInfo, removed?: string): Promise<void> {
-    const merged = new Map<string, SessionInfo>();
-    for (const info of await this.readIndex()) merged.set(info.id, info);
-    for (const info of this.infos.values()) if (!merged.has(info.id)) merged.set(info.id, info);
-    if (changed) merged.set(changed.id, changed);
+  private async saveIndex(changed?: Row, removed?: string): Promise<void> {
+    const path = this.dir + "/index.json";
+    const records = await this.readIndex();
+    const merged = new Map(records.map(r => [r.id, r]));
+    for (const row of this.infos.values()) if (!merged.has(row.id)) merged.set(row.id, row);
+    if (changed) {
+      const row = { ...changed, stamp: await this.stamp(this.path(changed.id)),
+        snapshot: await this.stamp(this.snapshot(changed.id)), writer: this.deviceId };
+      merged.set(row.id, row); this.infos.set(row.id, row);
+    }
     if (removed) merged.delete(removed);
-    await this.writeRecoverable(`${this.dir}/index.json`, JSON.stringify([...merged.values()]));
-    for (const info of merged.values()) this.infos.set(info.id, info);
+    if (records.length) await this.adapter.write(path + ".bak", JSON.stringify(records));
+    await this.adapter.write(path, JSON.stringify([...merged.values()]));
+    if (changed) this.dirtyIndex.delete(changed.id);
   }
-  // 每台设备只判断自己写下的快照是否丢失。别的设备的快照可能比主文件先同步到，
-  // 替它判断会把还在路上的写入当成丢失，生成重复副本；已被后来写入包含的快照谁都可以清理。
-  private async restoreRecovery(): Promise<void> {
-    const recovery = `${this.dir}/recovery`;
-    if (!await this.adapter.exists(recovery)) return;
-    for (const path of (await this.adapter.list(recovery)).files) {
-      const name = /\/([a-zA-Z0-9_-]{1,100})\.([a-zA-Z0-9_-]{1,100})\.json$/.exec(path);
-      const snapshot = name ? this.parseFile(await this.readText(path), name[1]) : null;
-      if (!name || !snapshot) continue;
-      const [, id, writer] = name;
-      const mainText = await this.readText(this.path(id));
-      const main = this.parseFile(mainText, id);
-      if (snapshot.legacy) {
-        if (!main || !containsSnapshot(main.session, snapshot.session)) await this.keepRecoveryCopy(snapshot.session);
-        await this.adapter.remove(path);
-        continue;
-      }
-      // 0.6.2 写回的主文件没有版本向量，排不出先后，按并发处理，避免用本机旧快照覆盖它的新内容。
-      const order = !main ? null : main.legacy ? "concurrent" : compareClocks(snapshot.clock, main.clock);
-      if (order === "before") { await this.adapter.remove(path); continue; }
-      if (writer !== this.deviceId) continue;
-      if (order === "equal") {
-        if (Date.now() - snapshot.session.updatedAt > SNAPSHOT_KEEP_MS) await this.adapter.remove(path);
-        continue;
-      }
-      if (order === "after" || (!main && mainText !== null)) {
-        // 本机的写入没有落到主文件（写入中断、被同步回滚或主文件损坏），补写回原会话。
-        await this.writeSession(snapshot.session, snapshot.clock);
-        this.remember(snapshot.session);
-        await this.saveIndex(this.info(snapshot.session));
-        continue;
-      }
-      // 主文件已被删除，或被并发写入覆盖：能合并就写回原会话，已包含在主文件里就只清理快照，否则另存为恢复副本。
-      const merged = main && mergeSessions(null, snapshot.session, main.session);
-      if (main && merged && contentSignature(merged) === contentSignature(main.session)) { await this.adapter.remove(path); continue; }
-      if (main && merged) {
-        await this.writeSession(merged, tick(mergeClocks(snapshot.clock, main.clock), this.deviceId));
-        this.remember(merged);
-        await this.saveIndex(this.info(merged));
-        continue;
-      }
-      await this.keepRecoveryCopy(snapshot.session);
-      await this.adapter.remove(path);
-    }
-  }
-  private async keepRecoveryCopy(snapshot: ChatSession): Promise<void> {
-    const fork = { ...snapshot, id: randomId("chat"), title: `${snapshot.title} · 恢复副本` };
-    await this.writeSession(fork, tick({}, this.deviceId));
-    this.remember(fork);
-    await this.saveIndex(this.info(fork));
-    this.warn(`会话「${snapshot.title}」有未写进主文件的内容，已保留为「${fork.title}」。`);
-  }
-  private async readJson(path: string): Promise<unknown> {
-    for (const candidate of [path, `${path}.bak`]) {
-      try { if (await this.adapter.exists(candidate)) return JSON.parse(await this.adapter.read(candidate)); }
-      catch { /* 元数据可从会话文件恢复。 */ }
-    }
-    return null;
-  }
-  // 目录可能来自另一台设备或旧版本，只取有效行的四个字段，其余字段不再写回。
-  private async readIndex(): Promise<SessionInfo[]> {
-    const rows = await this.readJson(`${this.dir}/index.json`);
-    const list: unknown[] = Array.isArray(rows) ? rows : [];
-    const infos: SessionInfo[] = [];
-    for (const row of list) {
-      if (!row || typeof row !== "object") continue;
-      const { id, title, createdAt, updatedAt } = row as Record<string, unknown>;
-      if (validSessionId(id) && typeof title === "string" && typeof createdAt === "number" && Number.isFinite(createdAt)
-        && typeof updatedAt === "number" && Number.isFinite(updatedAt)) infos.push({ id, title, createdAt, updatedAt });
-    }
-    return infos;
-  }
-  private async writeRecoverable(path: string, text: string): Promise<void> {
-    // DataAdapter 的覆盖写在各设备上并不保证原子性，保留上一份可解析数据后才写新内容。
-    if (await this.adapter.exists(path)) {
-      const previous = await this.adapter.read(path);
-      let valid = false;
-      try {
-        const parsed: unknown = JSON.parse(previous);
-        valid = path.endsWith("/index.json") ? Array.isArray(parsed) : normalizeSession(parsed) !== null;
-      } catch { /* 损坏的主文件不能覆盖上一次可用的备份。 */ }
-      if (valid) await this.adapter.write(`${path}.bak`, previous);
-    }
-    await this.adapter.write(path, text);
-  }
-  private enqueue(op: () => Promise<void>): Promise<void> {
+  flush(): Promise<void> { return this.pending; }
+  private enqueue<T>(op: () => Promise<T>): Promise<T> {
     const run = this.queue.then(op);
-    this.pending = run;
-    this.queue = run.catch(() => undefined);
+    this.pending = run.then(() => undefined);
+    this.queue = this.pending.catch(() => undefined);
     return run;
   }
 }

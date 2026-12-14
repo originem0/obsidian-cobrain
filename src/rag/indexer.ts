@@ -2,9 +2,9 @@ import { App, TFile, Notice } from "obsidian";
 import type { Embedder } from "./embedder";
 import { VectorStore } from "./vectorStore";
 import { chunkMarkdown } from "./chunker";
-import { fnv1a } from "../util/hash";
-import { IndexStore } from "./indexStore";
-import { allowedIndexPath, type IndexScopeSettings } from "./scope";
+import { fnv1a64 } from "../util/hash";
+import { identity, type IndexStore } from "./indexStore";
+import { indexConfig, allowedIndexPath, type IndexScopeSettings } from "./scope";
 
 export type IndexFileResult = "saved" | "removed" | "unchanged";
 export interface IndexFailure { path: string; message: string; at: number; }
@@ -30,53 +30,57 @@ export class Indexer {
     private embedder: Embedder,
     private store: VectorStore,
     private settings: IndexScopeSettings,
+    private active: () => boolean = () => true,
   ) {}
 
+  private epoch = 0;
+  invalidate(): void { this.epoch++; }
+  private guard(): () => boolean {
+    const epoch = this.epoch, config = indexConfig(this.settings);
+    return () => this.active() && epoch === this.epoch && config === indexConfig(this.settings);
+  }
   private async indexFile(file: TFile, persist: IndexStore, force: boolean): Promise<IndexFileResult> {
-    if (!shouldIndexPath(file.path, this.settings)) {
-      this.store.removeFile(file.path);
-      await persist.removeFile(file.path);
-      this.markChanged(file.path);
+    const { path } = file, mtime = file.stat.mtime, active = this.guard();
+    const valid = () => active() && file.path === path && file.stat.mtime === mtime
+      && (!this.app.vault.getAbstractFileByPath || this.app.vault.getAbstractFileByPath(path) === file)
+      && shouldIndexPath(path, this.settings);
+    const remove = async (): Promise<IndexFileResult> => {
+      this.store.removeFile(path);
+      await persist.removeFile(path);
+      this.markChanged(path);
       return "removed";
-    }
+    };
+    if (!shouldIndexPath(path, this.settings)) return remove();
+    if (!valid()) return "removed";
     const content = await this.app.vault.cachedRead(file);
-    const hash = fnv1a(content);
-    // 内容哈希未变（即便 mtime 变了）：跳过重嵌，仅同步 mtime，省下嵌入 API 调用。
-    // 覆盖「保存但无实质改动 / 重复重建 / 外部 touch」。块级增量 diff 留待后续，文件级是 80/20。
-    if (!force && this.store.getHash(file.path) === hash) {
-      if (this.store.getMtime(file.path) !== file.stat.mtime) {
-        this.store.setMtime(file.path, file.stat.mtime);
-        await persist.saveFile(file.path);
-        this.markChanged(file.path);
-        return "saved";
-      }
-      return "unchanged";
+    if (!valid()) return "removed";
+    // 改名移出会话记录目录后也要尊重导出文件的标记。
+    const conversation = /^---\r?\n/.test(content)
+      && /^cobrain_kind:\s*["']?conversation["']?\s*$/m.test(content.split(/\r?\n---\s*(?:\r?\n|$)/, 1)[0]);
+    if (conversation && !this.settings.indexConversations) return remove();
+    const hash = fnv1a64(content), unchanged = this.store.getHash(path) === hash;
+    const staged = new VectorStore();
+    if (!force && unchanged) {
+      if (this.store.getMtime(path) === mtime) return "unchanged";
+      staged.adopt(path, this.store);
+      staged.setMtime(path, mtime);
+    } else {
+      const chunks = chunkMarkdown(content);
+      if (!chunks.length) return remove();
+      if (!unchanged && this.store.getMtime(path) !== null) await remove();
+      if (!valid()) return "removed";
+      let vectors: number[][];
+      try { vectors = await this.embedder.embedDocuments(chunks.map(c => c.text), valid); }
+      catch (e) { if (!valid()) return "removed"; throw e; }
+      if (!valid()) return "removed";
+      if (vectors.length !== chunks.length) throw new Error("嵌入返回数量不匹配。");
+      staged.setFile(path, mtime, chunks.map((c, i) => ({ text: c.text, heading: c.heading, vector: vectors[i] })));
+      staged.setHash(path, hash);
     }
-    const chunks = chunkMarkdown(content);
-    if (chunks.length === 0) {
-      this.store.removeFile(file.path);
-      await persist.removeFile(file.path);
-      this.markChanged(file.path);
-      return "removed";
-    }
-    // 内容已变，旧向量不能继续冒充新文件。先移除旧分片；嵌入失败时宁可无索引。
-    this.store.removeFile(file.path);
-    await persist.removeFile(file.path);
-    if (!shouldIndexPath(file.path, this.settings)) return "removed";
-    const vectors = await this.embedder.embedDocuments(chunks.map(c => c.text));
-    // 嵌入请求在途时用户可能收窄允许范围；迟到结果不能重新放回被排除的笔记。
-    if (!shouldIndexPath(file.path, this.settings)) return "removed";
-    if (vectors.length !== chunks.length) {
-      throw new Error(`嵌入返回数量不匹配：请求 ${chunks.length}，返回 ${vectors.length}`);
-    }
-    this.store.setFile(
-      file.path,
-      file.stat.mtime,
-      chunks.map((c, i) => ({ text: c.text, heading: c.heading, vector: vectors[i] }))
-    );
-    this.store.setHash(file.path, hash);
-    await persist.saveFile(file.path);
-    this.markChanged(file.path);
+    await persist.saveFile(path, staged, identity(this.settings), valid, conversation);
+    if (!valid()) return "removed";
+    this.store.adopt(path, staged);
+    this.markChanged(path);
     return "saved";
   }
 
@@ -103,54 +107,49 @@ export class Indexer {
     };
   }
 
-  // 全量：跳过 mtime 未变的文件；删除已不存在文件的分片；每篇即时落分片(崩溃不丢进度)，结束写 meta + 清孤儿。
-  // 文件间并发跑（REINDEX_CONCURRENCY 路 worker 抢同一个队列）：重建耗时主要是逐篇打嵌入 API 的网络往返，
-  // 并发后墙钟时间约缩为 1/N。安全性：不同 worker 处理不同 path，store 的增删是同步操作、
-  // 分片文件按 path 哈希隔离，互不相踩；并发度压在 4，避免打爆嵌入端点的限流。
+  // 只并发计算不同文件。失败时保留同内容的已验证分片。
   async reindexAll(persist: IndexStore, embedModel: string, opts: { force?: boolean } = {}): Promise<void> {
     if (this.running) { new Notice("索引正在进行中，请稍候…"); return; }
     this.running = true;
-    const files = this.app.vault.getMarkdownFiles().filter(f => shouldIndexPath(f.path, this.settings));
-    const present = new Set(files.map(f => f.path));
-    for (const p of this.store.allPaths()) {
-      if (!present.has(p)) { this.store.removeFile(p); await persist.removeFile(p); }
-    }
-    let done = 0;
-    let failed = 0;
-    let cursor = 0;
-    const notice = new Notice("索引中… 0/" + files.length, 0);
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        const f = files[cursor++];
-        if (!f) return;
-        if (opts.force || this.store.getMtime(f.path) !== f.stat.mtime) {
+    let notice: Notice | undefined;
+    try {
+      const active = this.guard();
+      const files = this.app.vault.getMarkdownFiles().filter(f => shouldIndexPath(f.path, this.settings));
+      const present = new Set(files.map(f => f.path));
+      for (const p of this.store.allPaths()) {
+        if (!active()) return;
+        if (!present.has(p)) { this.store.removeFile(p); await persist.removeFile(p); }
+      }
+      let done = 0;
+      let failed = 0;
+      let cursor = 0;
+      notice = new Notice("索引中… 0/" + files.length, 0);
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const f = files[cursor++];
+          if (!f || !active()) return;
           try {
             await this.indexFile(f, persist, opts.force === true);
           } catch (e) {
-            // 单篇失败(如嵌入 API 抖动)不中断整轮；记数继续，结束时汇报
             failed++;
             this.recordFailure(f.path, e);
-            this.store.removeFile(f.path);
-            await persist.removeFile(f.path);
             console.error(`索引失败：${f.path}`, e);
           }
+          done++;
+          notice?.setMessage(`索引中… ${done}/${files.length}`);
         }
-        done++;
-        notice.setMessage(`索引中… ${done}/${files.length}`);
-      }
-    };
-    try {
-      await Promise.all(
-        Array.from({ length: Math.min(REINDEX_CONCURRENCY, files.length) }, () => worker()),
-      );
+      };
+      const results = await Promise.allSettled(Array.from({ length: Math.min(REINDEX_CONCURRENCY, files.length) }, worker));
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+      if (!active()) return;
       await persist.finalize(embedModel);
       this.lastFullReindexAt = Date.now();
       new Notice(
         failed ? `索引完成：${files.length} 篇，${failed} 篇失败（见控制台）` : `索引完成：${files.length} 篇`,
       );
     } finally {
-      notice.hide();
       this.running = false;
+      notice?.hide();
     }
   }
 

@@ -133,3 +133,11 @@ test("各任务使用自己的提示词，运行规则与概念图布局仍进�
   expect(systems[3]).toContain(settings.notePrompt);
   for (const system of systems) expect(system).toContain("材料与归属规则");
 });
+
+test("旧摘要占用也计入每批预算，历史不漏尾部", async () => {
+  const { tutor, chat } = fixture(4096);
+  const original = "材料".repeat(3200);
+  await tutor.ask([{ role: "user", content: original }], "继续", { summary: { text: "旧".repeat(1000), coveredCount: 0 } });
+  for (const [messages] of chat.chat.mock.calls) expect(historyTokens(messages)).toBeLessThanOrEqual(4096);
+  expect(chat.chat.mock.calls.filter(([m]) => summaryCall(m)).flatMap(([m]) => m.slice(2)).map(m => m.content).join("")).toBe(original);
+});

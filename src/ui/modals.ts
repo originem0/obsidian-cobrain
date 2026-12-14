@@ -46,7 +46,7 @@ export function askConfirm(app: App, title: string, message: string, okText = "�
   }(app), false);
 }
 export interface SaveOptions { title: string; body: string; append: boolean; }
-export function askSaveOptions(app: App, title: string, body: string, appendDefault: boolean): Promise<SaveOptions | null> {
+export function askSaveOptions(app: App, title: string, body: string, appendDefault: boolean, preview: (options: SaveOptions) => string): Promise<SaveOptions | null> {
   return openModal<SaveOptions | null>(finish => new class extends Modal {
     onOpen(): void {
       this.contentEl.addClass("cobrain-save-modal");
@@ -60,6 +60,12 @@ export function askSaveOptions(app: App, title: string, body: string, appendDefa
       const check = label.createEl("input", { type: "checkbox" });
       check.checked = appendDefault;
       label.createSpan({ text: "附上我的提问原文" });
+      const details = this.contentEl.createEl("details");
+      details.createEl("summary", { text: "核对完整文件（含来源、概念图及所选提问）" });
+      const full = details.createEl("pre");
+      const refresh = () => full.setText(preview({ title: titleField.value.trim() || title, body: bodyField.value, append: check.checked }));
+      titleField.oninput = bodyField.oninput = check.onchange = refresh;
+      refresh();
       buttons(this.contentEl, () => this.close(), () => {
         if (!bodyField.value.trim()) { bodyField.focus(); return; }
         finish({ title: titleField.value.trim() || title, body: bodyField.value, append: check.checked });

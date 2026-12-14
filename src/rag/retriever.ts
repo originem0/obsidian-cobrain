@@ -1,7 +1,7 @@
 import type { Embedder } from "./embedder";
 import { VectorStore, type QueryHit } from "./vectorStore";
 import type { CobrainSettings } from "../settings";
-import { allowedIndexPath, allowedRetrievalPath, type IndexScopeSettings, type RetrievalScope } from "./scope";
+import { indexFilter, indexConfig, allowedRetrievalPath, type IndexScopeSettings, type RetrievalScope } from "./scope";
 
 export class Retriever {
   // ready：检索前先 await 它，确保索引后台加载完成（见 main.ts 的 indexReady）。
@@ -15,9 +15,15 @@ export class Retriever {
   async retrieve(query: string, k = 8, scope?: RetrievalScope): Promise<QueryHit[]> {
     if (!scope || !this.settings.indexEnabled) return [];
     if (scope.mode === "folders" && !scope.folders?.length) return [];
+    const config = indexConfig(this.settings);
+    const valid = () => config === indexConfig(this.settings);
+    const allowed = indexFilter(this.settings);
     if (this.ready) await this.ready();
-    const qv = await this.embedder.embedQuery(query);
-    return await this.store.query(qv, k, this.settings.retrievalMinScore,
-      path => allowedIndexPath(path, this.settings) && allowedRetrievalPath(path, scope));
+    if (!valid()) return [];
+    const qv = await this.embedder.embedQuery(query, valid);
+    if (!valid()) return [];
+    const hits = await this.store.query(qv, k, this.settings.retrievalMinScore,
+      path => allowed(path) && allowedRetrievalPath(path, scope));
+    return valid() ? hits : [];
   }
 }

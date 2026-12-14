@@ -10,11 +10,11 @@ Cobrain is a text-only thinking partner for documents you choose. Open a note an
 - **Optional manual retrieval.** An opt-in index covers only folders you allow. It is searched only when you ask, and results join the conversation only after you pick them.
 - **Desktop and mobile.** Document conversations work on both without an index; mobile reads an index built on desktop. When the same conversation is edited on two synced devices, compatible changes are merged instead of overwriting each other.
 
-Cobrain requires Obsidian 1.7.2 or later and an OpenAI-compatible chat endpoint: a base URL, an API key and a model name, which you can type directly. The documents, excerpts and conversation context you attach are sent to the endpoint you configure. API keys are stored in plain text in the plugin's data file inside your vault, so syncing the plugin folder also syncs them. The interface and the rest of this guide are in Chinese.
+Cobrain requires Obsidian 1.7.2 or later and an OpenAI-compatible chat endpoint: a base URL, an API key and a model name, which you can type directly. The documents, excerpts and conversation context you attach are sent to the endpoint you configure. By default, the plugin stores API keys in plain text in your vault. Syncing the plugin folder also syncs those keys. On Obsidian 1.11.4 or later, you can switch to Obsidian’s secret storage in advanced settings. The interface and the rest of this guide are in Chinese.
 
 ## 简介
 
-当前版本 **0.6.3**。安装文件见 [GitHub Release](https://github.com/originem0/obsidian-cobrain/releases/tag/0.6.3)，本版让两台设备上的同一会话自动合并，不再生成多余的副本。
+当前版本 **0.6.4**。安装文件见 [GitHub Release](https://github.com/originem0/obsidian-cobrain/releases/tag/0.6.4)，本版修复了同步回滚后回答丢失、切换会话时误发草稿和关闭索引后仍继续上传的问题。
 
 Cobrain 围绕你明确选择的文档、选文和问题展开讨论。默认只需要一个文本模型；普通对话不建立索引、不检索全库、不调用嵌入端点。
 
@@ -31,7 +31,7 @@ Cobrain 围绕你明确选择的文档、选文和问题展开讨论。默认只
 
 需要 Obsidian 1.7.2 或更高版本。
 
-从 Release 下载 `cobrain-0.6.3.zip`，或分别下载 `main.js`、`manifest.json`、`styles.css`，复制到 `<vault>/.obsidian/plugins/cobrain/` 后启用插件。在设置中配置文本端点的 Base URL、API Key 和模型名称即可开始文档对话；模型名称可以直接填写，「检测」只是辅助，端点不提供 `/models` 也能使用。图像和嵌入端点都不是必需的。
+从 Release 下载 `cobrain-0.6.4.zip`，或分别下载 `main.js`、`manifest.json`、`styles.css`，复制到 `<vault>/.obsidian/plugins/cobrain/` 后启用插件。在设置中配置文本端点的 Base URL、API Key 和模型名称即可开始文档对话；模型名称可以直接填写，「检测」只是辅助，端点不提供 `/models` 也能使用。图像和嵌入端点都不是必需的。
 
 升级只替换这三个文件，保留 `data.json`、`sessions/` 和 `index/`。桌面重新加载插件，移动端同步后重启 Obsidian。旧版草稿会自动迁移，旧数据保留为迁移备份；原样的默认提示词会更新，自定义提示词保留。
 
@@ -46,7 +46,9 @@ npm run build
 
 ## 数据边界
 
-明确附加的文档、选文和对话上下文发往你配置的文本端点。仅启用可选索引时，允许范围内的笔记才会分块发送给嵌入端点。API Key 以明文保存在库内的插件数据 `data.json` 中，会话保存在 `sessions/`，索引保存在 `index/`；如果同步插件目录，这些数据（包括密钥）会随同步工具同步。
+明确附加的文档、选文和对话上下文发往你配置的文本端点。启用索引后，桌面端会自动把允许范围内新建或修改的笔记分块发送给嵌入端点，包括整理出的综述。完整会话导出默认排除。升级后，缺少端点标识的旧索引需要在桌面重新建立。
+
+配置保存在 `data.json`，会话、迁移备份、独立草稿和恢复快照在 `sessions/`，包含原文的索引在 `index/`。同步插件目录会同步这些文件。API Key 默认明文保存，Obsidian 1.11.4 起可在高级设置改用宿主密钥库。上次打开的会话仅在支持本地存储的设备上记住。
 
 ## 验证
 
@@ -58,9 +60,9 @@ npm run check:plugin
 npm run test:ui
 ```
 
-`npm run lint` 使用社区目录自动审核的同一套规则（eslint-plugin-obsidianmd），有意保留的警告及原因写在 `eslint.config.mjs` 中，新增警告会让检查失败。`npm run check:plugin` 检查版本号、最低版本映射、依赖锁定和英文说明。
+`npm run lint` 使用社区目录自动审核的同一套规则（eslint-plugin-obsidianmd），有意保留的警告及原因按规则和源代码位置登记在 `scripts/lint.mjs` 中，新增警告会让检查失败。`npm run check:plugin` 检查版本号、最低版本映射、依赖锁定和英文说明。
 
-浏览器验证复用项目已有的 esbuild 和本机 Chrome/Edge，不下载依赖，可用 `COBRAIN_CHROME` 指定浏览器路径。它运行实际的对话界面、设置页、会话存储和上下文逻辑，Obsidian 宿主用浏览器适配层模拟，不访问真实笔记或模型接口，不替代真实宿主、手机或模型效果的验收。截图和报告输出到已忽略的 `.audit/ui/`。
+浏览器验证使用 Node 22 或更高版本，复用项目已有的 esbuild 和本机 Chrome/Edge，不下载依赖，可用 `COBRAIN_CHROME` 指定浏览器路径。它运行实际的对话界面、设置页、会话存储和上下文逻辑，Obsidian 宿主用浏览器适配层模拟，不访问真实笔记或模型接口，不替代真实宿主、手机或模型效果的验收。截图和报告输出到已忽略的 `.audit/ui/`。
 
 ### 提示词改动的人工验收
 
@@ -79,4 +81,4 @@ npm run test:ui
 
 ## 版本记录
 
-本版改动见 [0.6.3 改动说明](docs/0.6.3-change-notes.md)，更早的版本说明见 [GitHub Releases](https://github.com/originem0/obsidian-cobrain/releases)。
+本版改动见 [0.6.4 改动说明](docs/0.6.4-change-notes.md)，更早的版本说明见 [GitHub Releases](https://github.com/originem0/obsidian-cobrain/releases)。

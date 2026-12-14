@@ -9,15 +9,15 @@ function create(parent: HTMLElement, tag: string, options: any = {}): HTMLElemen
   parent.appendChild(el); return el;
 }
 Object.assign(HTMLElement.prototype, {
-  empty() { (this as HTMLElement).replaceChildren(); },
-  createEl(tag: string, options: any) { return create(this, tag, options); },
-  createDiv(options: any) { return create(this, "div", options); },
-  createSpan(options: any) { return create(this, "span", options); },
-  addClass(...names: string[]) { this.classList.add(...names); },
-  removeClass(...names: string[]) { this.classList.remove(...names); },
-  setText(text: string) { this.textContent = text; },
-  setCssStyles(styles: any) { Object.assign(this.style, styles); },
-  setCssProps(props: Record<string, string>) { for (const [key, value] of Object.entries(props)) this.style.setProperty(key, value); },
+  empty(this: HTMLElement) { this.replaceChildren(); },
+  createEl(this: HTMLElement, tag: string, options: any) { return create(this, tag, options); },
+  createDiv(this: HTMLElement, options: any) { return create(this, "div", options); },
+  createSpan(this: HTMLElement, options: any) { return create(this, "span", options); },
+  addClass(this: HTMLElement, ...names: string[]) { this.classList.add(...names); },
+  removeClass(this: HTMLElement, ...names: string[]) { this.classList.remove(...names); },
+  setText(this: HTMLElement, text: string) { this.textContent = text; },
+  setCssStyles(this: HTMLElement, styles: any) { Object.assign(this.style, styles); },
+  setCssProps(this: HTMLElement, props: Record<string, string>) { for (const [key, value] of Object.entries(props)) this.style.setProperty(key, value); },
 });
 export class Component {
   children: Component[] = [];
@@ -100,7 +100,6 @@ export class Setting {
   addToggle(build: (component: ToggleComponent) => void) { build(new ToggleComponent(this.controlEl)); return this; }
   addSlider(build: (component: SliderComponent) => void) { build(new SliderComponent(this.controlEl)); return this; }
 }
-export class Plugin {}
 export const Platform = { isMobile: true };
 export const setIcon = (el: HTMLElement, icon: string) => {
   const paths: Record<string, string> = { history: "◷", plus: "+", "more-horizontal": "···" };
@@ -156,3 +155,9 @@ export class Menu {
     }
   }
 }
+
+export class Plugin {
+  constructor(public app: any, public manifest: any) {}
+}
+export const debounce = (fn: () => void) => Object.assign(fn, { cancel() {} });
+export const requireApiVersion = () => false;

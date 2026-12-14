@@ -1,6 +1,6 @@
 export interface Embedder {
   // 文档侧批量嵌入
-  embedDocuments(texts: string[]): Promise<number[][]>;
+  embedDocuments(texts: string[], valid?: () => boolean): Promise<number[][]>;
   // 查询侧嵌入
-  embedQuery(text: string): Promise<number[]>;
+  embedQuery(text: string, valid?: () => boolean): Promise<number[]>;
 }

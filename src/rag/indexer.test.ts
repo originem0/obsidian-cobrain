@@ -42,7 +42,7 @@ test("Indexer onModify 成功后更新 store、持久化分片和状态", async 
 
   expect(app.vault.cachedRead).toHaveBeenCalled();
   expect(embedder.embedDocuments).toHaveBeenCalled();
-  expect(persist.saveFile).toHaveBeenCalledWith("a.md");
+  expect(persist.saveFile).toHaveBeenCalledWith("a.md", expect.any(VectorStore), expect.any(Object), expect.any(Function), false);
   expect(store.allPaths()).toEqual(["a.md"]);
   expect(store.entryCount()).toBeGreaterThan(0);
   const status = indexer.getStatus();
@@ -138,5 +138,35 @@ test("读取文档在途时撤销范围，不会把内容发送到嵌入端点",
   settings.indexEnabled = false;
   resolve("这段原文不能在撤销后上传");
   await pending;
+  expect(embedDocuments).not.toHaveBeenCalled();
+});
+
+test("重建清理失败能退出忙状态", async () => {
+  const { store, indexer, persist } = fullReindexFixture(0, jest.fn());
+  store.setFile("gone.md", 1, [{ text: "a", heading: "", vector: [1] }]);
+  persist.removeFile.mockRejectedValueOnce(new Error("失败"));
+  await expect(indexer.reindexAll(persist as any, "m")).rejects.toThrow("失败");
+  expect(indexer.getStatus().running).toBe(false);
+});
+test("相同内容强制重算失败仍能查询，落盘失败可以重试", async () => {
+  const embed = jest.fn(async () => [[1]]);
+  const { store, indexer, persist } = fullReindexFixture(1, embed);
+  persist.saveFile.mockRejectedValueOnce(new Error("I/O"));
+  await indexer.reindexAll(persist as any, "m");
+  expect(store.entryCount()).toBe(0);
+  await indexer.reindexAll(persist as any, "m");
+  expect(store.entryCount()).toBe(1);
+  embed.mockRejectedValueOnce(new Error("offline"));
+  await indexer.reindexAll(persist as any, "m", { force: true });
+  expect((await store.query([1], 1))[0].path).toBe("f0.md");
+});
+test("全库模式也默认排除会话记录及移出目录的会话导出", async () => {
+  const settings = { indexEnabled: true, indexIncludeFolders: ".", indexExcludeFolders: "" };
+  expect(shouldIndexPath("cobrain-note/会话记录/a.md", settings)).toBe(false);
+  expect(shouldIndexPath("cobrain-note/会话记录/a.md", { ...settings, indexConversations: true })).toBe(true);
+  const embedDocuments = jest.fn();
+  const indexer = new Indexer({ vault: { cachedRead: async () => "---\ncobrain_kind: conversation\n---\nprivate" } } as any,
+    { embedDocuments } as any, new VectorStore(), settings);
+  await indexer.onModify({ path: "moved.md", stat: { mtime: 1 } } as any, { removeFile: jest.fn() } as any);
   expect(embedDocuments).not.toHaveBeenCalled();
 });

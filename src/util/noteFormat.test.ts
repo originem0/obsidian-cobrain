@@ -44,3 +44,8 @@ test("stripTrailingRelatedSection 不剥正文中间的相关区", () => {
   const body = "## 相关\n\n这里是在讨论相关性。\n\n## 下一步\n\n继续想。";
   expect(stripTrailingRelatedSection(body)).toBe(body);
 });
+
+test("围栏代码里的相关标题保留在预览里", () => {
+  const body = "正文\n~~~md\n## 相关\n必须保留\n~~~";
+  expect(stripTrailingRelatedSection(body)).toBe(body);
+});

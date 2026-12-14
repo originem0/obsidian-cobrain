@@ -1,5 +1,5 @@
 // 向量 int8 量化：把已 L2 归一化的 float 向量压成每维 1 字节，磁盘体积约降一个数量级。
-// 仅用于存储；读回后反量化为 number[]，检索逻辑不受影响。per-vector 对称量化，召回损失 <2%。
+// 检索时直接使用量化向量计算点积。
 
 export interface QuantizedVector {
   scale: number; // 该向量峰值 max(|vᵢ|)，反量化用
@@ -61,9 +61,10 @@ export function quantizeVector(vec: number[]): QuantizedVector {
 // 查询(float)·量化向量(int8 + scale) 的点积 = scale/127 · Σ(query_j·bytes_j)。
 // 与「先 dequantize 再点积」数值等价，故评分与 minScore 语义不变；省去运行时反量化与 float64 常驻。
 export function dotQuantized(query: number[], bytes: Int8Array, scale: number): number {
+  if (query.length !== bytes.length) throw new Error("嵌入维度不一致，请重建索引。");
   if (scale === 0) return 0;
   let s = 0;
-  const n = Math.min(query.length, bytes.length);
+  const n = bytes.length;
   for (let i = 0; i < n; i++) s += query[i] * bytes[i];
   return (s / 127) * scale;
 }

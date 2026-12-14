@@ -1,6 +1,7 @@
 import { requestUrl } from "obsidian";
 import { withTimeout } from "../util/withTimeout";
 import { classifyModels } from "./modelClassifier";
+import { parseEmbeddingResponse } from "../rag/apiEmbedder";
 import { parseChatResponse } from "./chatClient";
 export { classifyModels } from "./modelClassifier";
 
@@ -49,7 +50,7 @@ export async function testChat(
         body: JSON.stringify({
           model,
           messages: [{ role: "user", content: "hi" }],
-          max_tokens: 1,
+          max_tokens: 256,
         }),
         throw: false,
       }),
@@ -58,12 +59,12 @@ export async function testChat(
     );
     const ms = Date.now() - started;
     if (res.status === 200) {
-      // 不只看 200：推理模型在 max_tokens:1 下会 200 但 content 为空，借 parseChatResponse 验真有内容
+      // 连通并不保证能生成有效文本。
       try {
         parseChatResponse(res.json);
         return { ok: true, ms };
       } catch (e) {
-        return { ok: false, ms, error: e instanceof Error ? e.message : String(e) };
+        return { ok: false, ms, error: "已连通，" + (e instanceof Error ? e.message : String(e)) };
       }
     }
     return { ok: false, ms, error: `HTTP ${res.status} ${(res.text || "").slice(0, 200)}` };
@@ -78,6 +79,7 @@ export async function testChat(
 export async function detectEmbeddingModels(
   baseUrl: string,
   apiKey: string,
+  valid: () => boolean = () => true,
 ): Promise<{ id: string; dim: number }[]> {
   const base = baseUrl.replace(/\/+$/, "");
   const candidates = classifyModels(await listModels(baseUrl, apiKey)).embed;
@@ -85,6 +87,7 @@ export async function detectEmbeddingModels(
   const working: { id: string; dim: number }[] = [];
   const B = 6; // 小批并发，既快又不至于猛冲代理
   for (let i = 0; i < candidates.length; i += B) {
+    if (!valid()) break;
     const batch = candidates.slice(i, i + B);
     const results = await Promise.all(
       batch.map(async id => {
@@ -94,20 +97,13 @@ export async function detectEmbeddingModels(
               url: `${base}/embeddings`,
               method: "POST",
               headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-              body: JSON.stringify({ model: id, input: "测试" }),
+              body: JSON.stringify({ model: id, input: ["测试"] }),
               throw: false,
             }),
             PROBE_TIMEOUT_MS,
             "探测嵌入模型",
           );
-          let dim = 0;
-          if (r.status === 200) {
-            const json: unknown = r.json;
-            const data = json && typeof json === "object" ? (json as Record<string, unknown>).data : undefined;
-            const first: unknown = Array.isArray(data) ? data[0] : undefined;
-            const embedding = first && typeof first === "object" ? (first as Record<string, unknown>).embedding : undefined;
-            dim = Array.isArray(embedding) ? embedding.length : 0;
-          }
+          const dim = r.status === 200 ? parseEmbeddingResponse(r.json, 1)[0].length : 0;
           return dim > 0 ? { id, dim } : null;
         } catch {
           return null;

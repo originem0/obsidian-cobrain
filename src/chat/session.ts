@@ -8,6 +8,8 @@ export interface MaterialReference {
   origin: MaterialOrigin;
   text?: string;
   heading?: string;
+  author?: string;
+  source?: string;
 }
 export interface ContextSummaryState { text: string; coveredCount: number; }
 export interface SavedNoteState { stateSignature: string; path: string; savedAt: number; }
@@ -50,8 +52,20 @@ export function normalizeSession(raw: unknown): ChatSession | null {
   const history = rawHistory.flatMap((item): ChatMsg[] => {
     if (!item || typeof item !== "object") return [];
     const m = item as Record<string, unknown>;
-    return (m.role === "user" || m.role === "assistant") && typeof m.content === "string"
-      ? [{ role: m.role, content: m.content }] : [];
+    if ((m.role !== "user" && m.role !== "assistant") || typeof m.content !== "string") return [];
+    const msg: ChatMsg = { role: m.role, content: m.content };
+    if (validSessionId(m.id)) msg.id = m.id;
+    if (m.incomplete === true) msg.incomplete = true;
+    if (m.task === "ask" || m.task === "critique" || m.task === "concept") msg.task = m.task;
+    if (Array.isArray(m.materials)) {
+      msg.materials = (m.materials as unknown[]).flatMap(item => {
+        if (!item || typeof item !== "object") return [];
+        const { path, origin, version, ranges, kind } = item as Record<string, unknown>;
+        return typeof path === "string" && typeof origin === "string" && typeof version === "string"
+          && typeof ranges === "string" && typeof kind === "string" ? [{ path, origin, kind, version, ranges }] : [];
+      });
+    }
+    return [msg];
   });
   const materials: MaterialReference[] = [];
   const rawMaterials: unknown[] = Array.isArray(r.materials) ? r.materials : [];
@@ -67,6 +81,8 @@ export function normalizeSession(raw: unknown): ChatSession | null {
       origin: m.origin === "self" || m.origin === "external" || m.origin === "generated" ? m.origin : "unknown",
       ...(typeof m.text === "string" ? { text: m.text } : {}),
       ...(typeof m.heading === "string" ? { heading: m.heading } : {}),
+      ...(typeof m.author === "string" ? { author: m.author } : {}),
+      ...(typeof m.source === "string" ? { source: m.source } : {}),
     });
   }
   const s = r.contextSummary as ContextSummaryState | null;
@@ -111,7 +127,11 @@ export function conversationMarkdown(session: ChatSession): string {
   ]);
   return [
     `# ${session.title}`, "",
-    ...(materialList.length ? ["## 讨论材料", "", ...materialList, ""] : []),
-    ...session.history.flatMap(m => [`## ${m.role === "user" ? "我" : "副脑"}`, "", m.content, ""]),
+    ...(materialList.length ? ["## 当前附加材料", "", ...materialList, ""] : []),
+    ...session.history.flatMap(m => [
+      `## ${m.role === "user" ? "我" : m.task === "critique" ? "推敲观点" : m.task === "concept" ? "概念图" : "副脑"}${m.incomplete ? "（未完成）" : ""}`, "",
+      ...(m.materials?.map(r => `- ${r.path} · ${r.kind === "selection" ? "选文" : "文档"} · ${origins[r.origin as MaterialOrigin] ?? origins.unknown} · 版本 ${r.version} · ${r.ranges}`) ?? []),
+      ...(m.materials?.length ? [""] : []), m.content, "",
+    ]),
   ].join("\n");
 }

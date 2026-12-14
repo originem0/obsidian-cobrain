@@ -197,3 +197,11 @@
 .is-mobile .cobrain-material-controls { width: 100%; justify-content: space-between; }
 .is-mobile .cobrain-material-controls button, .is-mobile .cobrain-modal-actions button { min-height: 44px; }
 @media (prefers-reduced-motion: reduce) { .cobrain-root * { scroll-behavior: auto !important; } }
+
+.cobrain-save-modal details pre, .cobrain-status details pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 35vh;
+  overflow-y: auto;
+}
+.cobrain-status:has(details[open]) { max-height: 30vh; }

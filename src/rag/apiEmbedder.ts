@@ -73,12 +73,13 @@ export function parseEmbeddingResponse(json: unknown, expectedCount: number): nu
 // OpenAI 兼容的云端 embeddings。用 Obsidian requestUrl（免 CORS）异步调用，不占用主线程。
 // 持有 settings 引用，调用时读最新 baseUrl/key/model（改设置即时生效）。
 export class ApiEmbedder implements Embedder {
-  constructor(private settings: CobrainSettings) {}
+  constructor(private settings: CobrainSettings, private active: () => boolean = () => true) {}
 
-  private async embed(inputs: string[]): Promise<number[][]> {
+  private async embed(inputs: string[], valid?: () => boolean): Promise<number[][]> {
     const url = `${this.settings.embedBaseUrl.replace(/\/+$/, "")}/embeddings`;
     const maxRetries = 3;
     for (let attempt = 0; ; attempt++) {
+      if (!this.active() || (valid && !valid())) throw new Error("索引任务已取消。");
       const res = await withTimeout(
         requestUrl({
           url,
@@ -102,16 +103,16 @@ export class ApiEmbedder implements Embedder {
     }
   }
 
-  async embedDocuments(texts: string[]): Promise<number[][]> {
+  async embedDocuments(texts: string[], valid?: () => boolean): Promise<number[][]> {
     const out: number[][] = [];
     const B = 64; // OpenAI embeddings 接口支持批量 input
     for (let i = 0; i < texts.length; i += B) {
-      out.push(...(await this.embed(texts.slice(i, i + B))));
+      out.push(...(await this.embed(texts.slice(i, i + B), valid)));
     }
     return out;
   }
 
-  async embedQuery(text: string): Promise<number[]> {
-    return (await this.embed([text]))[0];
+  async embedQuery(text: string, valid?: () => boolean): Promise<number[]> {
+    return (await this.embed([text], valid))[0];
   }
 }

@@ -13,6 +13,7 @@ export class SseLineBuffer {
     const payloads: string[] = [];
     for (const raw of lines) {
       const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+      if (/^event:\s*error\s*$/.test(line)) throw new Error("模型返回错误事件，回答未完成。");
       if (!line.startsWith("data:")) continue;
       payloads.push(line.slice(5).trimStart());
     }

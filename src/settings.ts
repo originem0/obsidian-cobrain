@@ -13,6 +13,8 @@ export interface CobrainSettings {
   embedKey: string;
   embedModel: string;
   noteFolder: string;
+  useSecretStorage: boolean;
+  indexConversations: boolean;
   indexEnabled: boolean;
   indexIncludeFolders: string;
   contextBudgetTokens: number;
@@ -56,8 +58,6 @@ const DEFAULT_NOTE_PROMPT = `把这段对话整理成一张可继续思考的 Ob
 - 不输出 \`## 相关\` 区块，插件会用实际会话来源统一追加。`;
 
 const DEFAULT_INDEX_EXCLUDE_FOLDERS = "Templates, 模板, Archive, 归档";
-const LEGACY_DEFAULT_INDEX_EXCLUDE_FOLDERS = "cobrain-note, Templates, 模板, Archive, 归档";
-
 export const DEFAULT_SETTINGS: CobrainSettings = {
   llmBaseUrl: "",
   llmKey: "",
@@ -66,6 +66,8 @@ export const DEFAULT_SETTINGS: CobrainSettings = {
   embedKey: "",
   embedModel: "",
   noteFolder: "cobrain-note",
+  useSecretStorage: false,
+  indexConversations: false,
   indexEnabled: false,
   indexIncludeFolders: "",
   contextBudgetTokens: 24000,
@@ -104,9 +106,6 @@ export function normalizeSettingsData(data: unknown): { settings: CobrainSetting
   if (["ad7b61ea", "d40ef196"].includes(fnv1a(settings.notePrompt))) settings.notePrompt = DEFAULT_NOTE_PROMPT;
   settings.contextBudgetTokens = Math.round(Math.min(128000, Math.max(4096, settings.contextBudgetTokens)));
   settings.retrievalMinScore = Math.min(1, Math.max(0, settings.retrievalMinScore));
-  if (settings.indexExcludeFolders.trim() === LEGACY_DEFAULT_INDEX_EXCLUDE_FOLDERS) {
-    settings.indexExcludeFolders = DEFAULT_INDEX_EXCLUDE_FOLDERS;
-  }
   const legacyIndex = data && typeof data === "object" && "index" in data ? data.index : undefined;
   return { settings, legacyIndex };
 }
@@ -134,7 +133,8 @@ export class CobrainSettingTab extends PluginSettingTab {
 
   constructor(app: App, private plugin: CobrainPlugin) { super(app, plugin); }
 
-  display(): void {
+  display(): void { this.renderSettings(); }
+  private renderSettings(): void {
     const { containerEl } = this;
     containerEl.empty();
     containerEl.addClass("cobrain-settings");
@@ -157,6 +157,22 @@ export class CobrainSettingTab extends PluginSettingTab {
     });
 
     const advanced = this.collapsible(containerEl, "高级设置", false).body;
+    if (this.plugin.supportsSecrets) {
+      new Setting(advanced).setName("使用 Obsidian 密钥库").setDesc("开启后从共享配置移除明文密钥。关闭会将当前密钥写回插件配置。")
+        .addToggle(toggle => toggle.setValue(this.plugin.settings.useSecretStorage).onChange(async enabled => {
+          this.plugin.settings.useSecretStorage = enabled;
+          try { await this.plugin.saveSettings(); this.renderSettings(); }
+          catch (e) { this.plugin.settings.useSecretStorage = !enabled; toggle.setValue(!enabled); this.plugin.reportError(e); }
+        }));
+    }
+    if (this.plugin.hasLegacyDrafts) {
+      new Setting(advanced).setName("旧版草稿迁移备份").setDesc("清除备份不会删除已经迁移的会话。")
+        .addButton(b => b.setButtonText("清除旧备份").onClick(async () => {
+          const { askConfirm } = await import("./ui/modals");
+          if (!await askConfirm(this.app, "清除旧版草稿备份", "删除后无法从插件配置恢复旧版草稿。", "清除")) return;
+          try { await this.plugin.clearMigrationBackup(); this.renderSettings(); } catch (e) { this.plugin.reportError(e); }
+        }));
+    }
     this.renderConversationSection(advanced);
     this.renderConceptMapSection(advanced);
     this.renderIndexSection(advanced);
@@ -198,14 +214,15 @@ export class CobrainSettingTab extends PluginSettingTab {
             if (opts.kind === "embed") this.detected.embed = [];
             this.plugin.saveSettingsDebounced();
             new Notice("已复制文本端点的 URL 和 Key");
-            this.display(); // 整页重绘刷新输入框显示值（显式按钮操作，失焦可接受）
+            this.renderSettings(); // 整页重绘刷新输入框显示值（显式按钮操作，失焦可接受）
           }),
         );
     }
 
     this.text(body, "Base URL", "OpenAI 兼容端点", opts.urlKey, "", opts.kind);
-    this.secretText(body, "API Key", "明文保存在库内插件数据中；同步插件目录时也会同步密钥", opts.keyKey, "sk-...", opts.kind);
+    this.secretText(body, "API Key", s.useSecretStorage ? "密钥由 Obsidian 密钥库管理。请在每台设备确认可用性。" : "明文保存在库内插件数据中；同步插件目录时也会同步密钥", opts.keyKey, "sk-...", opts.kind);
 
+    const probeKey = () => JSON.stringify([s[opts.urlKey], s[opts.keyKey], s[opts.modelKey]]);
     const detectedOptions = this.modelOptions(opts.kind, s[opts.modelKey]);
     new Setting(body)
       .setName("Model")
@@ -231,18 +248,22 @@ export class CobrainSettingTab extends PluginSettingTab {
             new Notice("请先填 Base URL 和 API Key");
             return;
           }
+          const key = probeKey();
           const oldText = b.buttonEl.textContent || "检测";
           b.setButtonText("检测中…").setDisabled(true);
           const notice = new Notice(opts.kind === "embed" ? "正在逐个测试嵌入模型…" : "正在拉取模型列表…", 0);
           try {
             if (opts.kind === "embed") {
-              this.detected.embed = await detectEmbeddingModels(s[opts.urlKey], s[opts.keyKey]);
+              const models = await detectEmbeddingModels(s[opts.urlKey], s[opts.keyKey], () => key === probeKey());
+              if (key !== probeKey()) return;
+              this.detected.embed = models;
               this.status.embed = this.detected.embed.length
                 ? { state: "ok", text: `已连通 · ${this.detected.embed.length} 个` }
                 : { state: "fail", text: "没有可用嵌入模型" };
               new Notice(this.detected.embed.length ? `检测到 ${this.detected.embed.length} 个可用嵌入模型` : "没检测到可用的嵌入模型");
             } else {
               const ids = await listModels(s[opts.urlKey], s[opts.keyKey]);
+              if (key !== probeKey()) return;
               if (!ids.length) throw new Error("模型列表为空");
               const groups = classifyModels(ids);
               const picked = groups[opts.kind];
@@ -254,14 +275,14 @@ export class CobrainSettingTab extends PluginSettingTab {
                   : "未识别出该类模型，已列出全部模型供手选",
               );
             }
-            notice.hide();
             this.refreshModelDropdown(opts.kind);
           } catch (e) {
-            notice.hide();
+            if (key !== probeKey()) return;
             this.status[opts.kind] = { state: "fail", text: "检测失败" };
             const msg = e instanceof Error ? e.message : String(e);
             new Notice("检测失败：" + msg);
           } finally {
+            notice.hide();
             b.setButtonText(oldText).setDisabled(false);
             this.paintStatus(this.statusEls[opts.kind]!, this.status[opts.kind]);
           }
@@ -286,15 +307,18 @@ export class CobrainSettingTab extends PluginSettingTab {
               new Notice("请先填 Base URL、API Key 和 Model");
               return;
             }
+            const key = probeKey();
             const oldText = b.buttonEl.textContent || "测试";
             b.setButtonText("测试中…").setDisabled(true);
             try {
               const r = await testChat(s[opts.urlKey], s[opts.keyKey], s[opts.modelKey]);
+              if (key !== probeKey()) return;
               this.status.chat = r.ok
                 ? { state: "ok", text: `已连通 · ${r.ms}ms` }
                 : { state: "fail", text: r.error ?? "测试失败" };
-              new Notice(r.ok ? `聊天模型可用（${r.ms}ms）` : `聊天模型不可用：${r.error ?? "未知错误"}`);
+              new Notice(r.ok ? `聊天模型可用（${r.ms}ms）` : `未验证生成能力：${r.error ?? "未知错误"}`);
             } catch (e) {
+              if (key !== probeKey()) return;
               const msg = e instanceof Error ? e.message : String(e);
               this.status.chat = { state: "fail", text: msg };
               new Notice("测试失败：" + msg);
@@ -357,11 +381,23 @@ export class CobrainSettingTab extends PluginSettingTab {
   private renderIndexSection(container: HTMLElement): void {
     const s = this.plugin.settings;
     const { body } = this.collapsible(container, "索引范围与诊断", false);
-    body.createEl("p", { text: "普通文档对话不需要索引。只在手动检索其它资料时使用；未列入允许目录的笔记不会建立索引，也不会出现在检索结果中。" });
+    body.createEl("p", { text: "普通文档对话不需要索引。启用后桌面端会自动上传范围内新建或修改的笔记，包括综述。关闭会清理分片并停止后续请求，已发出的请求无法撤回。" });
     new Setting(body).setName("启用可选索引").addToggle(t => t.setValue(s.indexEnabled).onChange(async value => {
       s.indexEnabled = value;
       await this.plugin.indexScopeChanged().catch(e => this.plugin.reportError(e));
     }));
+    new Setting(body).setName("允许索引完整会话导出").setDesc("默认排除会话记录。开启后，允许目录内的完整问答也会发送给嵌入服务。")
+      .addToggle(toggle => toggle.setValue(s.indexConversations).onChange(async value => {
+        s.indexConversations = value;
+        await this.plugin.indexScopeChanged().catch(e => this.plugin.reportError(e));
+      }));
+    if (!Platform.isMobile) new Setting(body).setName("清空索引").setDesc("删除插件目录内的索引原文和向量，变更可能同步到其它设备。")
+      .addButton(b => b.setButtonText("清空索引").onClick(async () => {
+        const { askConfirm } = await import("./ui/modals");
+        if (!await askConfirm(this.app, "清空索引", "会删除全部分片，保留原笔记。", "清空")) return;
+        try { await this.plugin.resetIndexForEmbedModelChange(); new Notice("索引已清空。"); }
+        catch (e) { this.plugin.reportError(e); }
+      }));
     const scopeInput = (name: string, key: "indexIncludeFolders" | "indexExcludeFolders", desc: string) => {
       new Setting(body).setName(name).setDesc(desc).addTextArea(t => {
         t.setValue(s[key]).onChange(value => { s[key] = value; this.plugin.saveSettingsDebounced(); });
@@ -414,6 +450,11 @@ export class CobrainSettingTab extends PluginSettingTab {
     const s = this.plugin.settings;
     new Setting(parent).setName(name).setDesc(desc).addText(t =>
       t.setPlaceholder(ph).setValue(s[key]).onChange(v => {
+        if (s[key] !== v.trim() && resetStatus) {
+          s[resetStatus === "chat" ? "llmKey" : "embedKey"] = "";
+          const field = parent.querySelector<HTMLInputElement>('input[type="password"], input[data-key]');
+          if (field) field.value = "";
+        }
         s[key] = v.trim();
         if (resetStatus) {
           this.status[resetStatus] = { state: "untested" };
@@ -438,7 +479,7 @@ export class CobrainSettingTab extends PluginSettingTab {
       .setDesc(desc)
       .addText(t => {
         inputEl = t.inputEl;
-        t.inputEl.type = "password";
+        t.inputEl.type = "password"; t.inputEl.dataset.key = key;
         t.setPlaceholder(ph).setValue(s[key]).onChange(v => {
           s[key] = v.trim();
           if (resetStatus) {
@@ -461,18 +502,6 @@ export class CobrainSettingTab extends PluginSettingTab {
   }
 
   // 提示词等多行文本：不 trim（保留换行/缩进）
-  private textArea(parent: HTMLElement, name: string, desc: string, key: StringKeys): void {
-    const s = this.plugin.settings;
-    new Setting(parent).setName(name).setDesc(desc).addTextArea(t => {
-      t.setValue(s[key]).onChange(v => {
-        s[key] = v;
-        this.plugin.saveSettingsDebounced();
-      });
-      t.inputEl.rows = 6;
-      t.inputEl.addClass("cobrain-setting-textarea");
-    });
-  }
-
   private promptTextArea(parent: HTMLElement, name: string, desc: string, key: StringKeys, defaultValue: string): void {
     const s = this.plugin.settings;
     let setValue: ((v: string) => void) | null = null;

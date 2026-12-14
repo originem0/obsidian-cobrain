@@ -2,14 +2,17 @@ import { Component, ItemView, WorkspaceLeaf, MarkdownRenderer, Notice, Menu, Pla
 import type { ViewStateResult } from "obsidian";
 import type CobrainPlugin from "../main";
 import type { ChatSession, MaterialReference } from "../chat/session";
-import { conversationMarkdown } from "../chat/session";
+import { conversationMarkdown, randomId } from "../chat/session";
 import { readMaterials } from "../chat/materials";
 import type { ContextOpts } from "../tutor/tutor";
-import { fnv1a } from "../util/hash";
+import { same } from "../chat/sessionMerge";
+import { ChatRequest, pendingKey, type Task } from "../chat/request";
+import { stripTrailingRelatedSection } from "../util/noteFormat";
+import { fnv1a64 } from "../util/hash";
 import { extractMermaid } from "../util/mermaid";
 import { makeCancellable, CancelledError } from "../util/cancellable";
-import { saveNote, saveConversation } from "../noteWriter";
-import { askConfirm, askPrompt, askSaveOptions } from "./modals";
+import { formatNote, saveNote, saveConversation } from "../noteWriter";
+import { type SaveOptions, askConfirm, askPrompt, askSaveOptions } from "./modals";
 import { SessionPicker, MaterialModal } from "./sessionModals";
 import { RetrievalModal } from "./retrievalModal";
 
@@ -22,7 +25,7 @@ export function nearBottom(el: { scrollHeight: number; scrollTop: number; client
   return el.scrollHeight - el.scrollTop - el.clientHeight < 72;
 }
 export function sessionSignature(session: ChatSession): string {
-  return fnv1a(JSON.stringify({ history: session.history, materials: session.materials, mermaid: session.lastMermaid }));
+  return fnv1a64(JSON.stringify({ history: session.history, materials: session.materials, mermaid: session.lastMermaid }));
 }
 
 export class ChatView extends ItemView {
@@ -36,7 +39,9 @@ export class ChatView extends ItemView {
   private sendBtn!: HTMLButtonElement;
   private bottomBtn!: HTMLButtonElement;
   private composing = false;
-  private sending = false;
+  private request?: ChatRequest;
+  private edits = 0;
+  private shownMaterials: MaterialReference[] = [];
   private switchTicket = 0;
   private busy = false;
   private closed = false;
@@ -99,7 +104,7 @@ export class ChatView extends ItemView {
     this.sendBtn = composer.createEl("button", { text: "发送", cls: "cobrain-send mod-cta" });
     this.sendBtn.onclick = () => this.busy ? this.stop() : this.ui(() => this.send());
     this.inputEl.oninput = () => {
-      this.autoGrow();
+      this.edits++; this.autoGrow();
       if (this.session) { this.session.composer = this.inputEl.value; this.ui(() => this.plugin.persistSession(this.session!, false)); }
     };
     this.inputEl.addEventListener("compositionstart", () => { this.composing = true; });
@@ -113,7 +118,7 @@ export class ChatView extends ItemView {
     const doc = this.contentEl.ownerDocument, win = doc.defaultView ?? window;
     const catchUp = () => {
       const session = this.session;
-      if (session && !this.busy && !this.sending) this.ui(() => this.plugin.sessions.reconcile(session));
+      if (session && !this.busy) this.ui(() => this.plugin.sessions.reconcile(session));
     };
     this.registerDomEvent(win, "focus", catchUp);
     this.registerDomEvent(doc, "visibilitychange", () => { if (doc.visibilityState === "visible") catchUp(); });
@@ -126,14 +131,16 @@ export class ChatView extends ItemView {
   }
   private ui(action: () => Promise<unknown>): void { void action().catch(e => this.plugin.reportError(e)); }
   async openSession(session: ChatSession): Promise<void> {
-    if (this.session?.id === session.id || this.closed) return;
+    if (this.session === session || this.closed) return;
     const ticket = ++this.switchTicket;
     this.stop();
     if (this.currentTask) await this.currentTask;
     if (this.session) await this.plugin.persistSession(this.session);
     if (ticket !== this.switchTicket || this.closed) return;
     this.generation++;
+    const previous = this.session;
     this.session = session;
+    if (previous) this.plugin.releaseSession(previous, this);
     this.inputEl.value = session.composer;
     this.setStatus(""); this.autoGrow(); this.refreshSessionHeader();
     await this.renderHistory();
@@ -146,6 +153,7 @@ export class ChatView extends ItemView {
     if (!this.session || !this.titleEl) return;
     this.titleEl.setText(this.session.title); this.titleEl.title = this.session.title;
     const materials = this.session.materials;
+    this.shownMaterials = materials.map(m => ({ ...m }));
     const first = materials[0];
     const name = first?.path.split("/").pop()?.replace(/\.md$/i, "");
     const label = !first ? "未附加文档 · 仅聊天内容"
@@ -157,7 +165,7 @@ export class ChatView extends ItemView {
   async refreshStoredSession(): Promise<void> {
     if (this.closed || !this.session) return;
     this.refreshSessionHeader();
-    if (this.busy || this.sending) return;
+    if (this.busy) return;
     const top = this.messagesEl.scrollTop, following = this.following;
     // 只在草稿确实变化时重设输入框，否则正在输入时光标会跳到末尾。
     if (this.inputEl.value !== this.session.composer) { this.inputEl.value = this.session.composer; this.autoGrow(); }
@@ -165,21 +173,21 @@ export class ChatView extends ItemView {
     if (following) this.scrollToBottom(); else this.messagesEl.scrollTop = top;
   }
   private editMaterials(): void {
-    if (!this.session || this.busy || this.sending) return;
-    new MaterialModal(this.app, this.plugin, this.session, () => {
-      this.refreshSessionHeader(); this.ui(() => this.plugin.persistSession(this.session!));
+    const session = this.session;
+    if (!session || this.busy) return;
+    new MaterialModal(this.app, this.plugin, session, () => {
+      if (this.session === session) this.refreshSessionHeader();
+      this.ui(() => this.plugin.persistSession(session));
     }).open();
   }
-  quoteIntoInput(text: string, reference: MaterialReference): void {
-    if (!this.session) return;
-    // 明确选文后以选区替换同篇全文引用，避免用户只想讨论一句话却把整篇当默认材料。
-    this.session.materials = this.session.materials.filter(m => !(m.path === reference.path && m.kind === "document"));
-    this.session.materials.push(reference);
-    this.inputEl.value = text + this.inputEl.value;
-    this.session.composer = this.inputEl.value;
-    this.refreshSessionHeader(); this.autoGrow(); this.inputEl.focus();
-    this.inputEl.setSelectionRange(text.length, text.length);
-    this.ui(() => this.plugin.persistSession(this.session!));
+  attachSelection(reference: MaterialReference): void {
+    const session = this.session;
+    if (!session || this.busy) return;
+    session.materials = session.materials.filter(m => m.path !== reference.path || m.kind !== "document");
+    session.materials.push(reference);
+    this.refreshSessionHeader(); this.inputEl.focus();
+    this.ui(() => this.plugin.persistSession(session));
+    if (session.materials.length > 1) this.editMaterials();
   }
   private showMenu(event: MouseEvent): void {
     const session = this.session;
@@ -189,7 +197,8 @@ export class ChatView extends ItemView {
       menu.addItem(item => item.setTitle(title).setIcon(icon).setDisabled(disabled).onClick(() => this.ui(action)));
     };
     add("整理为笔记", "file-plus", () => this.saveAsNote(), this.busy || !session.history.length);
-    add("导出完整会话", "download", () => this.exportConversation(), !session.history.length);
+    if (session.lastSavedNote) add("重新整理为笔记", "refresh-cw", () => this.saveAsNote(true), this.busy);
+    add("导出完整会话", "download", () => this.exportConversation(), this.busy || !session.history.length);
     menu.addSeparator();
     menu.addItem(item => item.setTitle("手动查找其它资料").setIcon("search").setDisabled(this.busy).onClick(() => {
       new RetrievalModal(this.app, this.plugin, references => {
@@ -208,7 +217,7 @@ export class ChatView extends ItemView {
     menu.addItem(item => item.setTitle("设置").setIcon("settings").onClick(() => this.plugin.openPluginSettings()));
     menu.addSeparator();
     add("删除当前会话", "trash", async () => {
-      if (!await askConfirm(this.app, "删除这段会话", "会删除这段会话的完整记录，已导出的笔记会保留。", "删除会话")) return;
+      if (!await askConfirm(this.app, "删除这段会话", "会删除这段会话的完整记录，已导出的笔记、旧版迁移备份和未合并的设备记录会保留。", "删除会话")) return;
       this.stop(); if (this.currentTask) await this.currentTask;
       await this.plugin.deleteSession(session.id);
     });
@@ -261,7 +270,7 @@ export class ChatView extends ItemView {
   }
   private async renderHistory(): Promise<void> {
     if (!this.session) return;
-    const gen = this.generation;
+    const gen = ++this.generation;
     this.clearMessages();
     this.olderBtn = this.messagesEl.createEl("button", { cls: "cobrain-load-older" });
     this.renderedFrom = Math.max(0, this.session.history.length - 60);
@@ -278,7 +287,7 @@ export class ChatView extends ItemView {
       const message = this.session.history[i];
       await this.bubble(message.role as "user" | "assistant", message.content, i);
     }
-    if (this.session.history[this.session.history.length - 1]?.role === "user") this.retryLine("上次提问尚未完成，可以继续回答。");
+    if (gen === this.generation && !this.closed && pendingKey(this.session)) this.retryLine("上次回答尚未完成。");
   }
   private updateOlderButton(): void {
     this.olderBtn.hidden = this.renderedFrom === 0;
@@ -311,56 +320,73 @@ export class ChatView extends ItemView {
     this.updateOlderButton();
   }
   private async send(): Promise<void> {
-    if (!this.session || this.busy || this.sending) return;
-    if (!this.inputEl.value.trim()) return;
-    const problem = this.plugin.chatConfigProblem();
-    if (problem) { new Notice(problem); return; }
-    const release = this.plugin.acquireSessionRequest(this.session.id);
-    if (!release) { new Notice("这段会话正在另一个面板中回答，请稍后继续。"); return; }
-    this.sending = true;
-    try {
-      if (!await this.catchUp()) return;
-      // 接上记录期间可能还在输入，按此刻输入框里的内容发送。
-      const text = this.inputEl.value.trim();
-      if (!text) return;
-      this.messagesEl.querySelectorAll(".cobrain-empty, .cobrain-retry").forEach(el => el.remove());
-      this.session.history.push({ role: "user", content: text });
-      this.session.composer = ""; this.inputEl.value = ""; this.autoGrow();
-      await this.bubble("user", text, this.session.history.length - 1);
-      this.scrollToBottom();
-      await this.startResponse("ask", release);
-    } finally { this.sending = false; release(); }
+    const text = this.inputEl.value;
+    if (text.trim()) await this.startResponse("ask", null, text);
   }
-  // 提问或回答前先接上其它设备的记录：在旧内容上追加，两边历史分叉后只能另存副本。
-  private async catchUp(): Promise<boolean> {
+  private async startResponse(kind: Task, retry = this.session ? pendingKey(this.session) : null, text = ""): Promise<void> {
     const session = this.session;
-    if (!session) return false;
-    const before = session.history.length;
-    await this.plugin.sessions.reconcile(session);
-    if (this.closed || this.session !== session) return false;
-    if (session.history.length !== before) await this.renderHistory();
-    return true;
-  }
-  private async startResponse(kind: "ask" | "critique" | "concept", ownedRelease?: () => void): Promise<void> {
-    if (!this.session || this.busy) return;
+    if (!session || this.busy || this.closed || (kind === "ask" && !text && !retry)) return;
     const problem = this.plugin.chatConfigProblem();
     if (problem) { new Notice(problem); return; }
-    const release = ownedRelease ?? this.plugin.acquireSessionRequest(this.session.id);
+    const ticket = this.switchTicket, edits = this.edits;
+    const { llmBaseUrl, llmModel, llmKey } = this.plugin.settings;
+    const owns = () => !this.closed && this.session === session && this.switchTicket === ticket;
+    const request = new ChatRequest(session, kind, () => this.plugin.persistSession(session), () => owns()
+      && llmBaseUrl === this.plugin.settings.llmBaseUrl && llmModel === this.plugin.settings.llmModel && llmKey === this.plugin.settings.llmKey);
+    const release = this.plugin.acquireSessionRequest(session.id);
     if (!release) { new Notice("这段会话正在另一个面板中回答，请稍后继续。"); return; }
-    if (!ownedRelease && !await this.catchUp()) { release(); return; }
-    const task = this.respond(kind);
+    this.request = request;
+    const run = async () => {
+      this.setBusy(true);
+      const before = session.history.length, shown = this.shownMaterials;
+      const synced = await request.wait(this.plugin.sessions.reconcile(session));
+      if (!owns()) return;
+      if (session.history.length !== before) await request.wait(this.renderHistory());
+      if (!owns()) return;
+      if (!synced || !same(shown, session.materials) || (text && (edits !== this.edits || text !== this.inputEl.value))
+        || !request.accepts(text, text ? null : retry)) {
+        this.setStatus("会话、草稿或材料已变化，本次未发送。请核对后再操作。");
+        if (text && text !== session.composer && edits === this.edits
+          && !session.history.slice(before).some(m => m.role === "user" && m.content === text.trim())) {
+          const old = this.statusEl.createEl("details");
+          old.createEl("summary", { text: "查看发送前的草稿" });
+          old.createEl("pre", { text });
+        }
+        await request.wait(this.renderHistory());
+        return;
+      }
+      this.messagesEl.querySelectorAll(".cobrain-empty, .cobrain-retry").forEach(el => el.remove());
+      if (text) { this.inputEl.value = ""; this.autoGrow(); }
+      await request.submit(text);
+      if (text) {
+        await this.bubble("user", text.trim(), session.history.length - 1);
+        if (!request.current()) return;
+        this.scrollToBottom();
+      }
+      await this.respond(request);
+    };
+    const task = run().catch(async e => {
+      if (!owns()) return;
+      if (!(e instanceof CancelledError)) this.plugin.reportError(e);
+      await this.renderHistory();
+    }).finally(() => {
+      release(); this.request = undefined; this.currentTask = null; this.setBusy(false);
+      if (owns()) {
+        this.refreshSessionHeader();
+        if (this.inputEl.value !== session.composer) { this.inputEl.value = session.composer; this.autoGrow(); }
+      }
+    });
     this.currentTask = task;
-    try { await task; } finally { release(); if (this.currentTask === task) this.currentTask = null; }
+    await task;
   }
-  private async respond(kind: "ask" | "critique" | "concept"): Promise<void> {
-    const session = this.session!;
-    const gen = this.generation;
-    const abort = new AbortController(); this.currentAbort = abort; this.setBusy(true);
-    this.messagesEl.querySelectorAll(".cobrain-retry").forEach(el => el.remove());
-    const snapshot = session.history.map(m => ({ ...m }));
+  private async respond(request: ChatRequest): Promise<void> {
+    const { session, kind, signal } = request;
+    const snapshot = session.history.slice();
     const references = session.materials.map(m => ({ ...m }));
-    const active = () => !this.closed && gen === this.generation && this.session?.id === session.id;
-    let streamed = "", settled = false, committed = false;
+    const sameHistory = () => snapshot.length === session.history.length &&
+      same(snapshot[snapshot.length - 1], session.history[session.history.length - 1]);
+    const active = () => request.current() && (request.committed || sameHistory());
+    let streamed = "", settled = false;
     const el = this.messagesEl.createDiv({ cls: "cobrain-bubble cobrain-bubble-assistant" });
     const who = el.createDiv({ cls: "cobrain-who", text: "副脑" });
     const body = el.createDiv({ cls: "cobrain-body cobrain-stream", text: "思考中…" });
@@ -375,25 +401,26 @@ export class ChatView extends ItemView {
       if (this.following) this.scrollToBottom();
     };
     try {
-      await this.plugin.persistSession(session);
       this.refreshSessionHeader();
       const work = async () => {
         const documents = await readMaterials(this.app, references);
-        if (abort.signal.aborted) throw new CancelledError();
+        if (!active()) throw new CancelledError();
         const opts: ContextOpts = {
-          documents, summary: session.contextSummary, signal: abort.signal,
+          valid: active,
+          documents, summary: session.contextSummary, signal: signal,
           onDelta: delta => {
             if (settled || !active()) return;
             streamed += delta; body.setText(streamed);
             if (this.following) this.scrollToBottom();
           },
           onSummary: summary => {
-            if (settled || abort.signal.aborted || !active()) return;
+            if (settled || signal.aborted || !active()) return;
             session.contextSummary = summary;
           },
           onStatus: text => { if (!settled && active() && !streamed) body.setText(text); },
           onPrepared: info => {
-            if (settled || !active()) return;
+            if (settled || !active()) throw new CancelledError();
+            request.used = info.materials;
             const parts = [
               ...(info.excerpted.length ? [`${info.excerpted.length} 篇长文使用文内节选`] : []),
               ...(info.summarizedCount ? [`较早 ${info.summarizedCount} 条已整理，完整记录保留`] : []),
@@ -403,40 +430,51 @@ export class ChatView extends ItemView {
         };
         if (kind === "ask") {
           const latest = snapshot[snapshot.length - 1];
-          const result = await this.plugin.tutor.ask(snapshot.slice(0, -1), latest.content, opts);
+          if (latest.role !== "user" && !latest.incomplete) throw new CancelledError();
+          const result = latest.incomplete
+            ? await this.plugin.tutor.ask(snapshot, "从上一条未完成的回答继续，不重复已有内容。", opts)
+            : await this.plugin.tutor.ask(snapshot.slice(0, -1), latest.content, opts);
           return { text: result.reply, sources: result.sources };
         }
         const text = kind === "critique" ? await this.plugin.tutor.critique(snapshot, opts) : await this.plugin.tutor.conceptMap(snapshot, opts);
         return { text, sources: references.map(r => r.path) };
       };
-      const cancellable = makeCancellable(work()); this.currentCancel = cancellable.cancel;
-      const result = await cancellable.result;
+      const result = await request.wait(work());
+      if (!active()) throw new CancelledError();
       settled = true; streamed = result.text;
-      session.history.push({ role: "assistant", content: result.text });
-      committed = true;
-      for (const path of result.sources) if (!session.sources.includes(path)) session.sources.push(path);
       if (kind === "concept") session.lastMermaid = extractMermaid(result.text);
+      await request.commit(result.text);
       el.dataset.historyIndex = String(session.history.length - 1);
-      await this.plugin.persistSession(session);
       await finish(result.text);
     } catch (error) {
       settled = true;
-      if (streamed.trim() && !committed) {
-        session.history.push({ role: "assistant", content: streamed });
-        for (const reference of references) if (!session.sources.includes(reference.path)) session.sources.push(reference.path);
+      if (streamed.trim()) {
+        if (request.committed) await this.plugin.persistSession(session).catch(e => this.plugin.reportError(e));
+        else if (sameHistory()) await request.commit(streamed, true);
+        else {
+          // 外部已经回复时，部分回答仍属于原提问，不得接在远端的新问题后面。
+          const copy = { ...session, id: randomId("chat"), title: session.title + " · 中断副本",
+            history: snapshot, materials: references, composer: "", contextSummary: null, lastSavedNote: null };
+          copy.history.push({ role: "assistant", content: streamed, id: randomId("message"), incomplete: true,
+            task: kind, materials: request.used });
+          await this.plugin.sessions.save(copy);
+          this.plugin.releaseSession(copy);
+          new Notice("同步时收到新记录，未完成的回答已另存为中断副本。");
+          return;
+        }
         el.dataset.historyIndex = String(session.history.length - 1);
-        await finish(streamed);
-      } else if (committed && streamed.trim()) await finish(streamed);
-      else el.remove();
-      await this.plugin.persistSession(session).catch(e => this.plugin.reportError(e));
-      if (active()) {
-        const stopped = abort.signal.aborted || error instanceof CancelledError;
+        if (!this.closed && this.session === session) {
+          body.removeClass("cobrain-stream");
+          await this.renderAssistant(body, streamed);
+        }
+      } else el.remove();
+      if (!this.closed && this.session === session) {
+        const stopped = signal.aborted || error instanceof CancelledError;
         const message = stopped ? "已停止，已有内容已保存。" : error instanceof Error ? error.message : String(error);
-        if (kind === "ask" && !streamed.trim()) this.retryLine(message);
+        if (pendingKey(session)) this.retryLine(message);
         else this.setStatus(message);
       }
     } finally {
-      this.currentAbort = null; this.currentCancel = null; this.setBusy(false);
       this.trimRendered();
       // 回答结束不主动聚焦输入框，不抢移动端键盘，也不打断往回阅读。
     }
@@ -444,67 +482,96 @@ export class ChatView extends ItemView {
   private retryLine(message: string): void {
     const row = this.messagesEl.createDiv({ cls: "cobrain-retry", attr: { role: "status" } });
     row.createSpan({ text: message });
-    row.createEl("button", { text: "继续回答" }).onclick = () => this.ui(() => this.startResponse("ask"));
+    const session = this.session!;
+    const key = pendingKey(session), kind = session.history[session.history.length - 1]?.task ?? "ask";
+    row.createEl("button", { text: "继续回答" }).onclick = () => this.ui(() => this.startResponse(kind, key));
   }
-  stop(): void { this.currentAbort?.abort(); this.currentCancel?.(); }
+  stop(): void { this.request?.stop(); this.currentAbort?.abort(); this.currentCancel?.(); }
   async waitForCompletion(): Promise<void> { if (this.currentTask) await this.currentTask; }
   async replaceDeletedSession(id: string, replacement: ChatSession): Promise<void> {
     if (this.session?.id !== id) return;
     this.session = null;
     await this.openSession(replacement);
   }
-  private async saveAsNote(): Promise<void> {
-    if (!this.session || !this.session.history.length || this.busy) return;
+  private async saveAsNote(force = false): Promise<void> {
     const current = this.session;
-    const snapshot = JSON.parse(JSON.stringify(current)) as ChatSession;
-    const signature = sessionSignature(snapshot);
-    if (current.lastSavedNote?.stateSignature === signature) {
-      await this.app.workspace.openLinkText(current.lastSavedNote.path, ""); return;
-    }
-    const abort = new AbortController(); this.currentAbort = abort; this.setBusy(true); this.setStatus("正在整理为笔记…");
+    if (!current || !current.history.length || this.busy || this.closed) return;
+    const release = this.plugin.acquireSessionRequest(current.id);
+    if (!release) { new Notice("请等待本轮回答保存后再整理。"); return; }
+    const abort = new AbortController();
+    this.currentAbort = abort; this.setBusy(true); this.setStatus("正在整理为笔记…");
     const work = async () => {
+      const shown = this.shownMaterials;
+      if (!await this.plugin.sessions.reconcile(current)) throw new Error("会话版本已改变或无法核实，请检查本地记录。");
+      if (abort.signal.aborted) return;
+      if (!same(shown, current.materials)) throw new Error("材料已更新，请核对后重新整理。");
+      const snapshot = JSON.parse(JSON.stringify(current)) as ChatSession;
+      const settings = { ...this.plugin.settings };
       const documents = await readMaterials(this.app, snapshot.materials);
-      if (abort.signal.aborted) throw new CancelledError();
-      return this.plugin.tutor.summarizeNote(snapshot.history, {
+      if (abort.signal.aborted) return;
+      const signature = fnv1a64(JSON.stringify([sessionSignature(snapshot), documents, settings.notePrompt,
+        settings.llmModel, settings.llmBaseUrl, settings.contextBudgetTokens, settings.noteTags, settings.noteFolder, settings.appendConversation]));
+      const saved = snapshot.lastSavedNote;
+      if (!force && saved?.stateSignature === signature && this.app.vault.getAbstractFileByPath(saved.path)) {
+        await this.app.workspace.openLinkText(saved.path, ""); return;
+      }
+      const sources = new Set(snapshot.sources);
+      const note = await this.plugin.tutor.summarizeNote(snapshot.history, {
         documents, summary: snapshot.contextSummary, signal: abort.signal,
+        valid: () => settings.llmBaseUrl === this.plugin.settings.llmBaseUrl && settings.llmModel === this.plugin.settings.llmModel
+          && settings.llmKey === this.plugin.settings.llmKey && settings.notePrompt === this.plugin.settings.notePrompt,
+        onPrepared: info => info.materials?.forEach(m => sources.add(m.path)),
         onSummary: summary => { if (!abort.signal.aborted) current.contextSummary = summary; },
       });
+      return { snapshot, note, sources, settings, signature };
     };
-    const cancellable = makeCancellable(work()); this.currentCancel = cancellable.cancel;
-    const task = cancellable.result.then(() => undefined, () => undefined); this.currentTask = task;
-    let note: { title: string; body: string };
-    try { note = await cancellable.result; }
-    catch (e) { if (!abort.signal.aborted && !(e instanceof CancelledError)) this.plugin.reportError(e); return; }
+    const pending = makeCancellable(work()); this.currentCancel = pending.cancel;
+    const task = pending.result.then(() => undefined, () => undefined);
+    this.currentTask = task;
+    let result: Awaited<ReturnType<typeof work>>;
+    try { result = await pending.result; }
+    catch (e) { if (!abort.signal.aborted) this.plugin.reportError(e); return; }
     finally {
-      if (this.currentTask === task) this.currentTask = null;
-      if (this.currentAbort === abort) { this.currentAbort = null; this.currentCancel = null; this.setBusy(false); this.setStatus(""); }
+      release(); this.currentTask = null; this.currentAbort = null; this.currentCancel = null;
+      this.setBusy(false); this.setStatus("");
     }
-    if (abort.signal.aborted || this.closed) return;
-    // 只把请求计入在途任务；编辑预览弹窗不占住会话切换或关闭。保存始终使用冻结快照。
-    const options = await askSaveOptions(this.app, note.title, note.body, this.plugin.settings.appendConversation);
-    if (!options) return;
-    const path = await saveNote(this.app, this.plugin.settings, {
-      title: options.title, body: options.body,
-      sources: [...new Set([...snapshot.sources, ...snapshot.materials.map(m => m.path)])],
-      mermaid: snapshot.lastMermaid,
+    if (!result || abort.signal.aborted || this.closed) return;
+    const { snapshot, note, settings, signature, sources } = result;
+    const payload = (options: SaveOptions) => ({
+      title: options.title, body: options.body, sources: [...sources], mermaid: snapshot.lastMermaid,
       conversation: options.append ? snapshot.history.filter(m => m.role === "user").map(m => `**我**\n\n${m.content}`).join("\n\n") : null,
     });
-    if (this.plugin.sessions.has(current.id)) {
-      current.lastSavedNote = { stateSignature: signature, path, savedAt: Date.now() };
-      await this.plugin.persistSession(current);
+    const options = await askSaveOptions(this.app, note.title, stripTrailingRelatedSection(note.body), settings.appendConversation,
+      choice => formatNote(settings, payload(choice)));
+    if (!options) return;
+    const path = await saveNote(this.app, settings, payload(options));
+    if (this.plugin.sessions.has(snapshot.id)) {
+      const owner = await this.plugin.sessions.get(snapshot.id);
+      owner.lastSavedNote = { stateSignature: signature, path, savedAt: Date.now() };
+      await this.plugin.persistSession(owner);
+      this.plugin.releaseSession(owner);
     }
     new Notice(`已保存笔记：${path}`);
   }
   private async exportConversation(): Promise<void> {
-    if (!this.session) return;
-    const snapshot = JSON.parse(JSON.stringify(this.session)) as ChatSession;
-    const path = await saveConversation(this.app, this.plugin.settings, snapshot.title, conversationMarkdown(snapshot));
-    new Notice(`完整会话已导出：${path}`);
+    const session = this.session, ticket = this.switchTicket;
+    if (!session || this.busy) return;
+    const release = this.plugin.acquireSessionRequest(session.id);
+    if (!release) { new Notice("请等待本轮回答保存后再导出。"); return; }
+    try {
+      const synced = await this.plugin.sessions.reconcile(session).catch(() => false);
+      if (this.closed || this.switchTicket !== ticket) return;
+      if (!synced && !await askConfirm(this.app, "无法确认最新版本", "仅导出此面板可见的本地记录，内容可能不完整。", "导出本地副本")) return;
+      if (this.closed || this.switchTicket !== ticket) return;
+      const path = await saveConversation(this.app, this.plugin.settings, session.title, conversationMarkdown(session));
+      new Notice(`完整会话已导出：${path}`);
+    } finally { release(); }
   }
   async onClose(): Promise<void> {
     this.closed = true; this.stop();
     if (this.currentTask) await this.currentTask;
     if (this.session) await this.plugin.persistSession(this.session);
+    if (this.session) this.plugin.releaseSession(this.session, this);
     this.generation++; this.clearMessages(); this.contentEl.empty();
   }
 }

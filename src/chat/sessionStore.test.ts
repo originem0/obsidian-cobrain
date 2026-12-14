@@ -49,13 +49,14 @@ test("旧草稿迁移不再截断，并保留历史图片附件及来源", () =>
   expect(conversationMarkdown(sessions[0])).toContain("m119");
 });
 test("写入序列化，旧快照不能覆盖较新的消息", async () => {
-  const { store } = fixture(); await store.init();
+  const { store, adapter } = fixture(); await store.init();
   const session = newSession();
   const first = store.save(session);
   session.history.push({ role: "user", content: "新的消息" });
   const second = store.save(session);
   await Promise.all([first, second]); await store.flush();
-  expect((await store.get(session.id)).history[0].content).toBe("新的消息");
+  const restarted = open(adapter, "other"); await restarted.init();
+  expect((await restarted.get(session.id)).history[0].content).toBe("新的消息");
 });
 test("会话主文件损坏时恢复上一次备份；目录损坏时扫描原文件恢复", async () => {
   const { files, adapter, store } = fixture(); await store.init();
@@ -329,4 +330,148 @@ test("外部改动或删除之后不覆盖或复活原会话", async () => {
   files.set(`${DIR}/${session.id}.json`, JSON.stringify(changed));
   await expect(store.delete(session.id)).rejects.toThrow("其它设备更新");
   expect(files.has(`${DIR}/${session.id}.json`)).toBe(true);
+});
+test("覆盖后继续输入仍保护已确认的回答，写入次数不回退", async () => {
+  const { store, files, adapter } = fixture(); await store.init();
+  const s = newSession(), p = DIR + "/" + s.id + ".json";
+  s.history.push({ role: "user", content: "Q" }); await store.save(s);
+  const v1 = files.get(p)!;
+  s.history.push({ role: "assistant", content: "A" }); await store.save(s);
+  files.set(p, v1); await store.reconcile(s);
+  s.composer = "next"; await store.save(s, true);
+  const restarted = open(adapter, "device-a"); await restarted.init();
+  expect((await restarted.get(s.id))).toMatchObject({ history: [{content:"Q"}, {content:"A"}], composer:"next" });
+  expect(JSON.parse(files.get(p)!).clock["device-a"]).toBeGreaterThan(2);
+});
+test("冷读并发只产生一个对象，关闭不轮换备份，草稿单独保存", async () => {
+  const {store, adapter, files} = fixture(); await store.init();
+  const s = newSession(); s.history.push({role:"user",content:"x".repeat(100000)}); await store.save(s);
+  const b = open(adapter, "b"); await b.init();
+  const [x,y] = await Promise.all([b.get(s.id), b.get(s.id)]);
+  expect(x).toBe(y);
+  x.history.push({role:"assistant",content:"A"}); await b.save(x);
+  adapter.write.mockClear();
+  y.composer="字"; await b.save(y);
+  expect(adapter.write).toHaveBeenCalledTimes(1);
+  expect(adapter.write.mock.calls[0][1].length).toBeLessThan(512);
+  await b.save(y); expect(adapter.write).toHaveBeenCalledTimes(1);
+  const c = open(adapter,"c"); await c.init();
+  const loaded = await c.get(s.id);
+  expect(loaded.history.at(-1)?.content).toBe("A");
+  expect(loaded.composer).toBe("字");
+  expect(files.has(DIR+"/"+s.id+".json.bak")).toBe(true);
+  await expect(b.save({...x})).rejects.toThrow("旧面板");
+});
+test("原子写检查发现远端插入，重新合并，不能靠备份恰好还在", async()=>{
+  const {store,adapter,files}=fixture(); await store.init();
+  const s=newSession(); await store.save(s);
+  let changed=false;
+  Object.assign(adapter,{process: async (p:string, fn:(text:string)=>string)=>{
+    if(!changed){
+      const r=JSON.parse(files.get(p)!);r.history.push({role:"user",content:"remote"});r.clock.b=1;
+      files.set(p,JSON.stringify(r));changed=true;
+    }
+    files.set(p,fn(files.get(p)!));
+  }});
+  s.title="local";await store.save(s);await store.save(s);
+  expect(JSON.parse(files.get(DIR+"/"+s.id+".json")!)).toMatchObject({title:"local",history:[{content:"remote"}]});
+});
+test("主文件单条损坏不静默清空快照，读取异常隔离", async()=>{
+  const {store,adapter,files}=fixture(); await store.init();
+  const s=newSession(), good=newSession();await store.save(s);await store.save(good);
+  s.history.push({role:"assistant",content:"intact"});await store.save(s);
+  const p=DIR+"/"+s.id+".json", damaged=JSON.parse(files.get(p)!);
+  damaged.history[0].content=null;files.set(p,JSON.stringify(damaged));
+  const b=open(adapter,"device-a");await b.init();
+  expect((await b.get(s.id)).history[0].content).toBe("intact");
+  const read=adapter.read.getMockImplementation()!;
+  adapter.read.mockImplementation(async path=>{if(path===p)throw Error("I/O");return read(path);});
+  const c=open(adapter,"device-a");await c.init();
+  expect((await c.get(good.id)).id).toBe(good.id);
+  expect(c.warnings.length).toBeGreaterThan(0);
+});
+test("两份独立目录并发，覆盖后继续写，分支均存在，删除后旧面板关闭不复活", async()=>{
+  const a=fixture(), b=fixture("device-b");
+  await a.store.init(); const s=newSession();await a.store.save(s);
+  for(const [p,t] of a.files)b.files.set(p,t);
+  await b.store.init();const other=await b.store.get(s.id);
+  const original=s.id, p=DIR+"/"+s.id+".json";
+  s.history.push({role:"user",content:"A"});await a.store.save(s);
+  other.history.push({role:"user",content:"B"});await b.store.save(other);
+  a.files.set(p,b.files.get(p)!);await a.store.reconcile(s);
+  s.composer="next";await a.store.save(s);
+  const restarted=open(a.adapter,"device-a");await restarted.init();
+  const all=await Promise.all(restarted.list().map(row=>restarted.get(row.id)));
+  expect(all.map(c=>c.history[0].content).sort()).toEqual(["A","B"]);
+  const stale=await restarted.get(original);await a.store.delete(original);
+  await restarted.save(stale);await restarted.refresh();
+  expect(restarted.list()).toHaveLength(1);
+});
+
+test("带时间戳的目录不重复读历史，草稿保存只写本设备的增量", async () => {
+  const { store, files, adapter } = fixture();
+  Object.assign(adapter, { stat: async (p: string) => files.has(p) ? { mtime: 1, size: files.get(p)!.length } : null });
+  await store.init();
+  const s = newSession();
+  s.history.push({ role: "user", content: "x".repeat(1000000) });
+  await store.save(s);
+  for (let i = 0; i < 99; i++) await store.save(newSession());
+  adapter.read.mockClear();
+  const restarted = open(adapter, "device-a"); await restarted.init();
+  expect(adapter.read).toHaveBeenCalledTimes(1);
+  expect(restarted.referencing("无关.md")).toEqual([]);
+  const current = await restarted.get(s.id);
+  adapter.read.mockClear(); adapter.write.mockClear();
+  current.composer = "a"; await restarted.save(current, true);
+  await restarted.save(current, true);
+  expect(adapter.read.mock.calls.every(([p]) => p.includes("/drafts/"))).toBe(true);
+  expect(adapter.write).toHaveBeenCalledTimes(1);
+  expect(adapter.write.mock.calls[0][1].length).toBeLessThan(512);
+});
+test("释放面板后主文件被覆盖，再打开仍核对快照", async () => {
+  const { store, files } = fixture(); await store.init();
+  const s = newSession(); await store.save(s);
+  const p = DIR + "/" + s.id + ".json", prior = files.get(p)!;
+  s.history.push({ role: "assistant", content: "不可覆盖" }); await store.save(s);
+  store.release(s.id); files.set(p, prior);
+  expect((await store.get(s.id)).history.at(-1)?.content).toBe("不可覆盖");
+});
+test("同一版本号对应不同回答时，两份内容均可重启读取", async () => {
+  const { store, files, adapter } = fixture(); await store.init();
+  const s = newSession(); s.history.push({ role: "assistant", content: "甲" }); await store.save(s);
+  const path = DIR + "/" + s.id + ".json";
+  const changed = JSON.parse(files.get(path)!); changed.history[0].content = "乙";
+  files.set(path, JSON.stringify(changed));
+  await store.reconcile(s);
+  const reader = open(adapter, "device-a"); await reader.init();
+  const sessions = await Promise.all(reader.list().map(row => reader.get(row.id)));
+  expect(sessions.map(s => s.history[0].content)).toEqual(expect.arrayContaining(["甲", "乙"]));
+});
+test("删除时保留未合并的另一台设备快照并由写入设备恢复", async () => {
+  const { store, files, adapter } = fixture(); await store.init();
+  const s = newSession(); await store.save(s);
+  const p = DIR + "/" + s.id + ".json", old = JSON.parse(files.get(p)!);
+  s.history.push({ role: "assistant", content: "本机" }); await store.save(s);
+  files.set(p, JSON.stringify({ ...old, clock: { ...old.clock, b: 1 }, history: [{ role: "assistant", content: "另一台" }] }));
+  const b = open(adapter, "b"); await b.init(); await b.delete(s.id);
+  const a = open(adapter, "device-a"); await a.init();
+  expect(a.list()).toHaveLength(1);
+  expect((await a.get(a.list()[0].id)).history[0].content).toBe("本机");
+});
+
+test.each(["reconcile", "save", "restart"])("独立草稿保存后主文件回滚，%s 仍保留回答和草稿", async mode => {
+  const { store, files, adapter } = fixture(); await store.init();
+  const s = newSession(), path = DIR + "/" + s.id + ".json";
+  s.history.push({ role: "user", content: "Q" }); await store.save(s);
+  const old = files.get(path)!;
+  s.history.push({ role: "assistant", content: "A" }); await store.save(s);
+  s.composer = "下一问"; await store.save(s, true);
+  files.set(path, old);
+  if (mode === "reconcile") expect(await store.reconcile(s)).toBe(true);
+  if (mode === "save") { s.composer += "！"; await store.save(s, true); }
+  const restarted = open(adapter, "device-a"); await restarted.init();
+  expect(await restarted.get(s.id)).toMatchObject({
+    history: [{ content: "Q" }, { content: "A" }], composer: mode === "save" ? "下一问！" : "下一问",
+  });
+  expect(JSON.parse(files.get(path)!).clock["device-a"]).toBeGreaterThan(3);
 });

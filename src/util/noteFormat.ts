@@ -34,7 +34,14 @@ export function stripTrailingRelatedSection(markdown: string): string {
   const lines = markdown.trimEnd().split(/\r?\n/);
   let lastH2 = -1;
   let relatedH2 = -1;
+  let fence = "";
   lines.forEach((line, i) => {
+    const mark = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (mark && mark[1].startsWith(fence) && !mark[2].trim()) fence = "";
+      return;
+    }
+    if (mark) { fence = mark[1]; return; }
     if (/^##\s+.+\s*$/.test(line.trim())) {
       lastH2 = i;
       if (/^##\s+相关\s*$/.test(line.trim())) relatedH2 = i;

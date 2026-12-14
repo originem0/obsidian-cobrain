@@ -50,14 +50,14 @@ test("normalizeSettingsData 兼容新版 settings 包装结构", () => {
   expect(out.settings.llmBaseUrl).toBe(DEFAULT_SETTINGS.llmBaseUrl);
 });
 
-test("normalizeSettingsData 把短暂发布过的错误默认排除列表迁回新默认", () => {
+test("normalizeSettingsData 不擅自收窄已有的排除列表", () => {
   const out = normalizeSettingsData({
     settings: {
       indexExcludeFolders: "cobrain-note, Templates, 模板, Archive, 归档",
     },
   });
 
-  expect(out.settings.indexExcludeFolders).toBe("Templates, 模板, Archive, 归档");
+  expect(out.settings.indexExcludeFolders).toBe("cobrain-note, Templates, 模板, Archive, 归档");
 });
 
 test("DEFAULT_SETTINGS 新安装不预填第三方端点和模型", () => {

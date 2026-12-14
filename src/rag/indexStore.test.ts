@@ -24,71 +24,57 @@ function mockApp(adapter: any) {
   } as any;
 }
 
-test("IndexStore 移动端从 data.json.index 只读加载，不写、不删、不回写 data.json", async () => {
-  const adapter = {
-    exists: jest.fn().mockResolvedValue(false),
-    list: jest.fn(),
-    read: jest.fn(),
-    write: jest.fn(),
-    mkdir: jest.fn(),
-    remove: jest.fn(),
-    rmdir: jest.fn(),
-  };
+test.each([true, false])("无法验证端点的旧索引不参与查询，移动端=%s", async readOnly => {
+  const adapter = { exists: jest.fn().mockResolvedValue(false), write: jest.fn(), remove: jest.fn() };
   const store = new VectorStore();
-  const indexStore = new IndexStore(mockApp(adapter), { id: "cobrain", dir: ".obsidian/plugins/cobrain" } as any, store, true);
-  const migrated = jest.fn();
-
-  const model = await indexStore.load({ legacyDataIndex: legacyIndex(), onMigratedLegacyDataIndex: migrated });
-
-  expect(model).toBe("embed-old");
-  expect((await store.query([1, 0], 1))[0].path).toBe("a.md");
+  const disk = new IndexStore(mockApp(adapter), { id: "cobrain" } as any, store, readOnly);
+  await disk.load({ legacyDataIndex: legacyIndex() });
+  expect(store.entryCount()).toBe(0);
+  expect(disk.skipped).toBe(1);
   expect(adapter.write).not.toHaveBeenCalled();
-  expect(adapter.mkdir).not.toHaveBeenCalled();
   expect(adapter.remove).not.toHaveBeenCalled();
-  expect(migrated).not.toHaveBeenCalled();
 });
 
-test("IndexStore 桌面端从 data.json.index 写出分片后回调删除旧字段", async () => {
-  const adapter = {
-    exists: jest.fn().mockResolvedValue(false),
-    list: jest.fn(),
-    read: jest.fn(),
-    write: jest.fn().mockResolvedValue(undefined),
-    mkdir: jest.fn().mockResolvedValue(undefined),
-    remove: jest.fn(),
-    rmdir: jest.fn(),
-  };
-  const store = new VectorStore();
-  const indexStore = new IndexStore(mockApp(adapter), { id: "cobrain", dir: ".obsidian/plugins/cobrain" } as any, store, false);
-  const migrated = jest.fn().mockResolvedValue(undefined);
-
-  const model = await indexStore.load({ legacyDataIndex: legacyIndex(), onMigratedLegacyDataIndex: migrated });
-
-  expect(model).toBe("embed-old");
-  expect(adapter.write).toHaveBeenCalled();
-  expect(adapter.write.mock.calls.some((call: unknown[]) => String(call[0]).endsWith("meta.json"))).toBe(true);
-  expect(migrated).toHaveBeenCalledTimes(1);
-});
-
-test("IndexStore 跳过缺少路径的残缺分片，其余分片照常加载", async () => {
-  const dir = ".obsidian/plugins/cobrain/index";
-  const files: Record<string, string> = {
-    [`${dir}/meta.json`]: JSON.stringify({ embedModel: "embed-x" }),
-    [`${dir}/a.json`]: JSON.stringify({ path: "a.md", mtime: 1, hash: "h", entries: [{ chunkIdx: 0, text: "猫", heading: "", vector: [1, 0] }] }),
-    [`${dir}/broken.json`]: JSON.stringify({ entries: [{ chunkIdx: 0, text: "狗", heading: "", vector: [0, 1] }] }),
-  };
-  const adapter = {
-    exists: jest.fn(async (p: string) => p === dir || p in files),
-    list: jest.fn(async () => ({ files: Object.keys(files), folders: [] })),
-    read: jest.fn(async (p: string) => files[p]),
-    write: jest.fn(), mkdir: jest.fn(), remove: jest.fn(), rmdir: jest.fn(),
-  };
-  const errors = jest.spyOn(console, "error").mockImplementation(() => undefined);
-  const store = new VectorStore();
-  const model = await new IndexStore(mockApp(adapter), { id: "cobrain", dir: ".obsidian/plugins/cobrain" } as any, store, true).load();
-  expect(model).toBe("embed-x");
-  expect(store.allPaths()).toEqual(["a.md"]);
+test("增量写入绑定端点、模型和维度，部分损坏时不接受半片", async () => {
+  const files = new Map<string, string>(), dirs = new Set<string>();
+  const app = mockApp({
+    exists: async (p: string) => files.has(p) || dirs.has(p), mkdir: async (p: string) => dirs.add(p),
+    list: async () => ({ files: [...files.keys()] }), read: async (p: string) => files.get(p),
+    write: async (p: string, t: string) => files.set(p, t), remove: async (p: string) => files.delete(p),
+  });
+  const manifest = { id: "cobrain" } as any, staged = new VectorStore();
+  staged.setFile("a.md", 42, [{ text: "正文", heading: "", vector: [1, 0] }]);
+  staged.setHash("a.md", "hash");
+  const expected = { embedModel: "a", endpoint: "b" };
+  const desktop = new IndexStore(app, manifest, staged, false);
+  await desktop.saveFile("a.md", staged, expected, () => true);
+  const store = new VectorStore(), disk = new IndexStore(app, manifest, store, true);
+  expect(await disk.load({ expected })).toBe("a");
   expect(store.entryCount()).toBe(1);
-  expect(errors).toHaveBeenCalledWith("Cobrain: 分片缺少路径", `${dir}/broken.json`);
-  errors.mockRestore();
+  await disk.load({ expected: { ...expected, endpoint: "c" } });
+  expect(store.entryCount()).toBe(0);
+  const shard = [...files.keys()].find(p => !p.endsWith("meta.json"))!;
+  const content = JSON.parse(files.get(shard)!);
+  content.entries.push({ ...content.entries[0], chunkIdx: 1, q: "AQ==" });
+  files.set(shard, JSON.stringify(content));
+  await disk.load({ expected });
+  expect(store.entryCount()).toBe(0);
+  expect(await disk.changed()).toBe(false);
+  const now = Date.now();
+  const time = jest.spyOn(Date, "now").mockReturnValue(now + 61_000);
+  try { expect(await disk.changed()).toBe(true); }
+  finally { time.mockRestore(); }
+  await desktop.prune(() => false);
+  expect(files.has(shard)).toBe(false);
+  expect(await disk.changed()).toBe(true);
+});
+
+test("懒加载前删除文件时清理旧版单文件索引，移动端只读", async () => {
+  const legacy = ".obsidian/plugins/cobrain/index.json";
+  const adapter = { exists: async (p: string) => p === legacy, remove: jest.fn() };
+  const disk = (mobile: boolean) => new IndexStore(mockApp(adapter), { id: "cobrain" } as any, new VectorStore(), mobile);
+  await disk(true).removeFile("a.md");
+  expect(adapter.remove).not.toHaveBeenCalled();
+  await disk(false).removeFile("a.md");
+  expect(adapter.remove).toHaveBeenCalledWith(legacy);
 });

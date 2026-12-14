@@ -4,10 +4,7 @@ import obsidianmd from "eslint-plugin-obsidianmd";
 // 与社区目录自动审核使用同一套规则（eslint-plugin-obsidianmd recommended），本地结果与线上评分卡逐条对应。
 // 审核只扫插件源码与 manifest；测试、浏览器验证和构建脚本不进入发布包，这里同样不扫。
 //
-// 以下警告有意保留，数量记在 package.json 的 --max-warnings 中，新增任何警告都会让检查失败：
-// - chatClient.ts 使用 fetch（2 处）：流式输出和真正中止请求只能用 fetch，requestUrl 不支持；CORS 失败时已回退 requestUrl。
-// - 设置页未实现 getSettingDefinitions（1 处）：1.13 的声明式设置会取代 display() 渲染，最低版本 1.7.2 仍需要现有设置页。
-// - no-deprecated（5 处）：display() 与 setDynamicTooltip() 在 1.13 之前没有替代；keyCode 229 是 Safari/iOS 输入法确认回车的唯一可靠信号。
+// 兼容旧版宿主、输入法及流式读取所需的例外在 scripts/lint.mjs 按规则和源码位置登记。其余警告一律阻断。
 export default [
   {
     ignores: [

@@ -33,3 +33,22 @@ test("只有标题的长大纲仍会提取相关原文，不会只剩节选提�
   const outline = Array.from({ length: 300 }, (_, i) => `## 一般概念${i}`).join("\n") + "\n## 不可替代的关键命题";
   expect(selectDocumentText(outline, "不可替代的关键命题", 700).text).toContain("不可替代的关键命题");
 });
+
+test("预算不足一块时，节选覆盖尾部答案并记录真实区间", () => {
+  const selected = selectDocumentText("甲".repeat(670) + "黑天鹅答案" + "乙".repeat(800), "解释黑天鹅", 320);
+  expect(selected.text).toContain("黑天鹅答案");
+  expect(selected.ranges).toMatch(/字符 \d+–\d+/);
+});
+test("相邻块没有省略标记，短文让出的预算留给长文", () => {
+  const selected = formatMaterials([{ reference: ref, text: "a ".repeat(4000) },
+    { reference: { ...ref, path: "b.md" }, text: "x" }], "", 1200);
+  expect(selected.text).not.toContain("中间内容省略");
+  expect(selected.text.split("a ").length).toBeGreaterThan(700);
+  expect(selected.used[1].ranges).toBe("全文");
+});
+test("选文归属与来源冻结，不读当前作者", async () => {
+  const app: any = { vault: { getAbstractFileByPath: jest.fn() } };
+  const docs = await readMaterials(app, [{ ...ref, kind: "selection", text: "快照", author: "旧作者", source: "旧出处" }]);
+  expect(docs[0]).toMatchObject({ author: "旧作者", source: "旧出处" });
+  expect(app.vault.getAbstractFileByPath).not.toHaveBeenCalled();
+});

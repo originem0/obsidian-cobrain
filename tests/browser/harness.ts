@@ -1,3 +1,4 @@
+import CobrainPlugin from "../../src/main";
 import { ChatView } from "../../src/ui/chatView";
 import { Tutor } from "../../src/tutor/tutor";
 import { DEFAULT_SETTINGS } from "../../src/settings";
@@ -18,13 +19,13 @@ const adapter: any = {
   read: async (p: string) => { if (!files.has(p)) throw new Error("missing"); return files.get(p)!; },
   write: async (p: string, value: string) => { files.set(p, value); }, remove: async (p: string) => { files.delete(p); },
 };
-const file = (path: string) => docs.has(path) ? new TFile(path) : null;
+const file = (path: string) => docs.has(path) ? new (TFile as unknown as new (path: string) => TFile)(path) : null;
 let activePath = "阅读/因果推断.md";
 const app: any = {
   vault: {
-    adapter, getAbstractFileByPath: (path: string) => file(path) ?? (folders.has(path) ? {} : null), getMarkdownFiles: () => [...docs.keys()].map(path => new TFile(path)),
+    adapter, getAbstractFileByPath: (path: string) => file(path) ?? (folders.has(path) ? {} : null), getMarkdownFiles: () => [...docs.keys()].map(path => new (TFile as unknown as new (path: string) => TFile)(path)),
     read: async (f: TFile) => docs.get(f.path), createFolder: async (path: string) => { folders.add(path); },
-    create: async (path: string, content: string) => { if (docs.has(path)) throw new Error("exists"); docs.set(path, content); return new TFile(path); },
+    create: async (path: string, content: string) => { if (docs.has(path)) throw new Error("exists"); docs.set(path, content); return new (TFile as unknown as new (path: string) => TFile)(path); },
   },
   metadataCache: { getFileCache: () => ({ frontmatter: { author: "材料原作者" } }) },
   workspace: { requestSaveLayout: () => undefined, activeEditor: null, openLinkText: async () => undefined },
@@ -39,20 +40,18 @@ const chat = { chat: async (messages: any[], opts: any = {}) => {
   const text = "原作者把相关性和因果关系区分开了。这里值得追问的是，机制解释是否足以排除共同原因。\n\n例如，观察到两件事经常同时出现，还不能确定改变其中一件就会改变另一件。我们需要看看干预、反例和替代解释分别支持了什么。\n\n你可以先从文章中的一个具体例子出发，检验它排除了哪些解释，又留下了哪些解释。";
   opts.onDelta?.(text); return text;
 } };
-const sessions = new SessionStore(adapter, "plugin/sessions");
+const plugin: any = new CobrainPlugin(app, { id: "cobrain" } as any);
+const sessions = new SessionStore(adapter, "plugin/sessions", undefined, (s, prev) => plugin.sessionChanged(s, prev));
 await sessions.init();
-const runningSessions = new Map<string, symbol>();
-const plugin: any = {
-  acquireSessionRequest: (id: string) => { if (runningSessions.has(id)) return null; const token = Symbol(); runningSessions.set(id, token); return () => { if (runningSessions.get(id) === token) runningSessions.delete(id); }; },
-  app, sessions, settings: { ...DEFAULT_SETTINGS, llmBaseUrl: "test", llmKey: "test", llmModel: "test" },
+const persist = plugin.persistSession.bind(plugin);
+Object.assign(plugin, {
+  sessions, settings: { ...DEFAULT_SETTINGS, llmBaseUrl: "test", llmKey: "test", llmModel: "test" },
   tutor: new Tutor(chat as any, { ...DEFAULT_SETTINGS }),
   currentDocument: () => file(activePath), documentReference: (f: TFile) => ({ id: `document:${f.path}`, path: f.path, kind: "document", origin: "unknown" }),
-  persistSession: async (session: ChatSession) => {
-    if (failSave && session.history.at(-1)?.role === "assistant") { failSave = false; throw new Error("模拟磁盘写入失败"); }
-    session.updatedAt = Date.now(); if (session.title === "新对话" && session.history[0]) session.title = session.history[0].content.slice(0, 30);
-    await sessions.save(session);
+  persistSession: async (session: ChatSession, immediate = true) => {
+    if (immediate && failSave && session.history.at(-1)?.role === "assistant") { failSave = false; throw new Error("模拟磁盘写入失败"); }
+    await persist(session, immediate);
   },
-  rememberSession: async () => undefined, chatConfigProblem: () => null,
   reportError: (e: any) => errors.push(e.message), openPluginSettings: () => undefined,
   searchNotes: async (_query: string, scope: any) => { w.searchCalls++; return scope.mode === "vault" || scope.folders?.includes("外部") ? [{ path: "外部/另一篇文章.md", text: "另一位作者的观点", score: 0.9 }] : []; },
   openSession: async (id: string, preferred: ChatView) => preferred.openSession(await sessions.get(id)),
@@ -60,9 +59,10 @@ const plugin: any = {
     const session = newSession([plugin.documentReference(file(activePath))]); await sessions.save(session); await preferred.openSession(session);
   },
   deleteSession: async (id: string) => sessions.delete(id),
-};
+});
 const host = document.getElementById("host")!;
 const view = new ChatView({ app, contentEl: host } as any, plugin);
+app.workspace.iterateAllLeaves = (fn: any) => fn({ view });
 await view.onOpen();
 const initial = newSession([plugin.documentReference(file(activePath))]);
 initial.title = "因果关系需要什么证据";
@@ -70,7 +70,7 @@ initial.history = [{ role: "user", content: "这篇文章里，相关性和因�
 await sessions.save(initial); await view.openSession(initial);
 w.searchCalls = 0;
 const tick = () => new Promise(r => setTimeout(r, 15));
-async function until(test: () => boolean, label: string) { const end = Date.now() + 5000; while (!test()) { if (Date.now() > end) throw new Error(`Timeout: ${label}`); await tick(); } }
+async function until(test: () => boolean, label: string) { const end = Date.now() + 5000; while (!test()) { if (Date.now() > end) throw new Error(`Timeout: ${label} ${errors.join()} ${host.querySelector(".cobrain-status")?.textContent} ${(Notice as any).messages?.join()}`); await tick(); } }
 function assert(condition: unknown, message: string) { if (!condition) throw new Error(message); }
 function input(text: string) { const field = host.querySelector("textarea")!; field.value = text; field.dispatchEvent(new Event("input")); return field; }
 function click(label: string) { const button = [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.getAttribute("aria-label") === label || b.textContent === label); if (!button) throw new Error(`Missing button: ${label}`); button.click(); }
@@ -131,8 +131,10 @@ w.runTests = async () => {
   assert((view as any).session.history.length === 0, "New session polluted");
   pending.emit("迟到内容不得串入新会话"); pending.resolve("迟到的完整回答"); await tick();
   assert((view as any).session.history.length === 0, "Late completion crossed sessions");
-  await view.openSession(original);
+  await view.openSession(await sessions.get(original.id));
   assert(field.value === "等待期间写下的下一问", "Composer draft lost");
+  assert((view as any).session.history.at(-1).incomplete && host.querySelector(".cobrain-retry"), "Missing partial reply retry");
+  passed.push("partial message and retry survive reopening");
   passed.push("stop, preserve partial reply and draft, isolate late results");
   responseMode = "immediate";
   const long = newSession([plugin.documentReference(file(activePath))]); long.title = "长对话验证";
@@ -170,8 +172,12 @@ w.runTests = async () => {
   activePath = "外部/另一篇文章.md";
   await plugin.startConversation(view);
   const preview = document.querySelector<HTMLTextAreaElement>(".cobrain-note-preview")!; preview.value = "用户审阅后的判断，保留原作者的归属。";
+  preview.value += "\n## 相关\n手动保留";
+  preview.dispatchEvent(new Event("input"));
+  const expectedNote = document.querySelector(".cobrain-save-modal details pre")?.textContent;
   click("保存笔记"); await until(() => [...docs.values()].some(content => content.includes("用户审阅后的判断")), "save reviewed note");
   const savedNote = [...docs.values()].find(content => content.includes("用户审阅后的判断"))!;
+  assert(expectedNote === savedNote && savedNote.includes("手动保留"), "Saved note differs from preview");
   assert(savedNote.includes("阅读/因果推断") && !savedNote.includes("外部/另一篇文章"), "Save mixed in new session sources");
   passed.push("editable summary snapshot survives session switch and keeps original sources");
   // 另一台设备已在同一会话追加问答：在内容过期的面板上发送，应先接上外部记录，不另存副本。
@@ -185,6 +191,51 @@ w.runTests = async () => {
   assert(stale.history[stored.history.length - 1].content === "另一台设备收到的回答" && stale.history.at(-2)?.content === "在旧面板上继续问", "Stale panel did not catch up before sending");
   assert(sessions.list().length === count && host.textContent?.includes("另一台设备收到的回答"), "Stale panel forked or did not render the caught-up reply");
   passed.push("stale panel catches up with another device before sending");
+  const remote = (s: ChatSession, patch: Partial<ChatSession>) => {
+    const path = `plugin/sessions/${s.id}.json`, d = JSON.parse(files.get(path)!);
+    files.set(path, JSON.stringify({ ...d, ...patch, clock: { ...d.clock, other: 1 } }));
+  };
+  const seed = async (draft: string) => {
+    const s = newSession(); s.composer = draft;
+    await sessions.save(s); await view.openSession(s);
+    return s;
+  };
+  const calls = modelCalls.length;
+  const asked = await seed("已发送");
+  remote(asked, { composer: "", history: [{ role: "user", content: "已发送" }, { role: "assistant", content: "已回复" }] });
+  await (view as any).send();
+  assert(asked.history.length === 2 && field.value === "", "Repeated remote question");
+  const retry = await seed("");
+  retry.history.push({ role: "user", content: "未回答" });
+  await plugin.persistSession(retry);
+  await view.refreshStoredSession();
+  remote(retry, { history: [...retry.history, { role: "assistant", content: "已经回答" }] });
+  click("继续回答"); await view.waitForCompletion();
+  assert(retry.history.length === 2 && retry.history.at(-1)?.content === "已经回答", "Stale retry repeated");
+  passed.push("remote completion invalidates retry");
+  const changed = await seed("旧草稿");
+  remote(changed, { composer: "新草稿" }); await (view as any).send();
+  assert(changed.composer === "新草稿" && field.value === "新草稿" && host.textContent?.includes("旧草稿"), "Draft lost");
+  const swapped = await seed("材料更新");
+  remote(swapped, { materials: [plugin.documentReference(file(activePath))] });
+  await (view as any).send();
+  assert(swapped.history.length === 0 && field.value === "材料更新", "Unconfirmed material sent");
+  const next = await seed("另一个面板的草稿"), first = await seed("保留第一份");
+  remote(first, { history: [{ role: "assistant", content: "延迟渲染" }] });
+  const originalRender = (view as any).renderAssistant.bind(view);
+  let enterRender!: () => void, unblock!: () => void;
+  const reached = new Promise<void>(done => { enterRender = done; });
+  const barrier = new Promise<void>(done => { unblock = done; });
+  (view as any).renderAssistant = async (...args: any[]) => {
+    if (args[1] === "延迟渲染") { enterRender(); await barrier; }
+    await originalRender(...args);
+  };
+  const sending = (view as any).send(); await reached;
+  await view.openSession(await sessions.get(next.id)); unblock(); await sending;
+  (view as any).renderAssistant = originalRender;
+  assert(next.history.length === 0 && first.composer === "保留第一份" && field.value === next.composer, "Cross-session draft loss");
+  assert(modelCalls.length === calls, "Unexpected network calls during synchronization");
+  passed.push("remote reply blocks duplicate", "both drafts visible", "material change blocks request", "switch cancels delayed render");
   assert(errors.length === 0, `Unexpected errors: ${errors.join(", ")}`);
   return { passed, modelCalls: modelCalls.length, sessions: sessions.list().length };
 };

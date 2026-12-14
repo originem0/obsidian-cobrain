@@ -184,3 +184,15 @@ test("DONE 是完成信号，不读取之后的数据，并释放流资源", asy
   expect(cancel).toHaveBeenCalledTimes(1);
   expect(releaseLock).toHaveBeenCalledTimes(1);
 });
+
+test.each(["", 'data: {"error":{"message":"失败"}}\n', 'event: error\ndata: {}\ndata: [DONE]\n',
+  'data: {"choices":[{"finish_reason":"length"}]}\n'])("断流或异常结束不能提交半条回答 %s", async suffix => {
+  const mock = async () => sseResponse(['data: {"choices":[{"delta":{"content":"半句"}}]}\n', suffix]);
+  const delta = jest.fn();
+  await expect(new ChatClient(settings, mock as typeof fetch).chat(msgs, { onDelta: delta })).rejects.toThrow();
+  expect(delta).toHaveBeenCalledWith("半句");
+  expect(requestUrl).not.toHaveBeenCalled();
+});
+test("非流式 length 即使包含文字也不当成完整摘要", () => {
+  expect(() => parseChatResponse({ choices: [{ finish_reason: "length", message: { content: "半句" } }] })).toThrow("不完整");
+});

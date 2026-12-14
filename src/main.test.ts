@@ -78,7 +78,8 @@ test("冲突分流后请求锁和当前会话仍跟随本地副本", async () =>
   release();
   expect(plugin.acquireSessionRequest(session.id)).not.toBeNull();
   await plugin.saveSettings();
-  expect((plugin.saveData as jest.Mock).mock.calls.at(-1)[0].lastSessionId).toBe(session.id);
+  expect((plugin as any).lastSessionId).toBe(session.id);
+  expect((plugin.saveData as jest.Mock).mock.calls.at(-1)[0]).not.toHaveProperty("lastSessionId");
   expect(app.workspace.requestSaveLayout).toHaveBeenCalled();
 });
 test("设备标识保存在本机并在重启后沿用，快照按设备命名", async () => {
@@ -120,12 +121,17 @@ test("切换文档不会偷换已有会话范围，新会话使用新的当前�
 });
 test("旧草稿只迁移一次；删除迁移会话后重启不会复活", async () => {
   const raw = { chatDrafts: { 1: { history: [{ role: "user", content: "旧提问" }] } } };
-  const { plugin } = await fixture(raw);
+  const { plugin, files } = await fixture(raw);
   expect(plugin.sessions.has("legacy-1")).toBe(true);
   await plugin.deleteSession("legacy-1");
   const saved = (plugin.saveData as jest.Mock).mock.calls.at(-1)![0];
   expect(saved.sessionsMigrated).toBe(true);
-  expect(saved.chatDrafts).toEqual(raw.chatDrafts);
+  expect(saved).not.toHaveProperty("chatDrafts");
+  const backup = [...files.keys()].find(p => p.endsWith(".backup"))!;
+  expect(JSON.parse(files.get(backup)!)).toEqual(raw.chatDrafts);
+  (plugin.loadData as jest.Mock).mockResolvedValue(saved);
+  await plugin.clearMigrationBackup();
+  expect(files.has(backup)).toBe(false);
 });
 
 
@@ -157,4 +163,57 @@ test("删除一个打开的会话后，关联面板切换到仍存在的会话",
   expect(plugin.sessions.has(id)).toBe(false);
   expect(leaves[0].view.sessionId).not.toBe(id);
   expect(plugin.sessions.has(leaves[0].view.sessionId)).toBe(true);
+});
+
+test("切换面板不写共享设置，外部设置原地更新，保存只合入本机改动", async () => {
+  const { plugin } = await fixture({ settings: { llmModel: "old" }, sessionsMigrated: true });
+  const settings = plugin.settings;
+  (plugin.loadData as jest.Mock).mockResolvedValue({ settings: { llmModel: "remote" }, sessionsMigrated: true });
+  await plugin.rememberSession("local"); await plugin.saveSettings();
+  expect(plugin.saveData).not.toHaveBeenCalled();
+  await plugin.onExternalSettingsChange();
+  expect(plugin.settings).toBe(settings); expect(settings.llmModel).toBe("remote");
+  settings.noteTags = "local";
+  (plugin.loadData as jest.Mock).mockResolvedValue({ settings: { llmModel: "latest" }, sessionsMigrated: true });
+  await plugin.saveSettings();
+  expect((plugin.saveData as jest.Mock).mock.calls[0][0].settings).toMatchObject({ llmModel: "latest", noteTags: "local" });
+});
+test("启用宿主密钥库后共享配置不再包含两类密钥，迁移备份可单独清除", async () => {
+  (requireApiVersion as jest.Mock).mockReturnValue(true);
+  try {
+    const { plugin, app } = await fixture({ settings: { llmKey: "test-chat", embedKey: "test-embed" }, sessionsMigrated: true, chatDrafts: { 1: {} } });
+    const keys = new Map();
+    app.secretStorage = { getSecret: (k: string) => keys.get(k), setSecret: (k: string, v: string) => keys.set(k, v) };
+    plugin.settings.useSecretStorage = true; await plugin.saveSettings();
+    const data = (plugin.saveData as jest.Mock).mock.calls.at(-1)[0];
+    expect(data.settings).toMatchObject({ llmKey: "", embedKey: "", useSecretStorage: true });
+    (plugin.loadData as jest.Mock).mockResolvedValue(data);
+    await plugin.clearMigrationBackup();
+    expect((plugin.saveData as jest.Mock).mock.calls.at(-1)[0]).not.toHaveProperty("chatDrafts");
+    expect(plugin.settings.llmKey).toBe("test-chat");
+  } finally { (requireApiVersion as jest.Mock).mockReturnValue(false); }
+});
+test("切到 PDF 不附加旧 Markdown，重复重建只执行一次", async () => {
+  const { plugin, activate } = await fixture();
+  activate(Object.assign(new TFile(), { path: "a.pdf", extension: "pdf" }));
+  expect((await plugin.createSession()).materials).toEqual([]);
+  Object.assign(plugin.settings, { indexEnabled: true, indexIncludeFolders: ".", embedKey: "key", embedModel: "m", embedBaseUrl: "test" });
+  const rebuild = jest.spyOn(plugin.indexer, "reindexAll").mockResolvedValue();
+  await Promise.all([plugin.rebuildIndex(), plugin.rebuildIndex()]);
+  expect(rebuild).toHaveBeenCalledTimes(1);
+});
+
+test("导出文件移出会话目录后撤销授权，懒加载前也清除磁盘上的分片", async () => {
+  const { plugin, docA, files } = await fixture({ settings: {
+    indexEnabled: true, indexIncludeFolders: ".", indexConversations: true, embedModel: "m",
+  }, sessionsMigrated: true });
+  plugin.store.setFile(docA.path, 1, [{ text: "整理前的完整问答", heading: "", vector: [1] }]);
+  plugin.store.setHash(docA.path, "hash");
+  await plugin.indexStore.saveFile(docA.path, plugin.store, { embedModel: "m", endpoint: "e" }, () => true, true);
+  const containsText = () => [...files.values()].some(text => text.includes("整理前的完整问答"));
+  expect(containsText()).toBe(true);
+  plugin.settings.indexConversations = false;
+  await plugin.indexScopeChanged();
+  expect(plugin.store.entryCount()).toBe(0);
+  expect(containsText()).toBe(false);
 });

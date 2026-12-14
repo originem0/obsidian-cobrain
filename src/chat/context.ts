@@ -23,31 +23,24 @@ export function historyCutoff(history: ChatMsg[], budget: number, alreadyCovered
   return Math.max(alreadyCovered, cutoff);
 }
 
-export function summaryBatches(messages: ChatMsg[], budget: number): ChatMsg[][] {
-  const batches: ChatMsg[][] = [];
-  let batch: ChatMsg[] = [], used = 0;
-  const limit = Math.max(256, budget);
+// 摘要长度每轮变化，只计算本批能容纳的前缀。以三分之一 token 为单位避免浮点舍入。
+export function summaryBatch(messages: ChatMsg[], budget: number): ChatMsg[] {
+  const batch: ChatMsg[] = [];
+  let left = budget;
   for (const m of messages) {
-    // 单条长消息也完整分批进入摘要，不以 slice 截掉尾部。
-    let piece = "";
-    let pieceTokens = 8;
-    const pieces: ChatMsg[] = [];
+    if (left < 10) break;
+    let end = 0, units = 0;
     for (const c of m.content) {
-      const cost = c.charCodeAt(0) < 128 ? 1 / 3 : 2;
-      if (piece && pieceTokens + cost > limit) {
-        pieces.push({ role: m.role, content: piece }); piece = ""; pieceTokens = 8;
-      }
-      piece += c; pieceTokens += cost;
+      const next = units + (c.charCodeAt(0) < 128 ? 1 : 6);
+      if (next > (left - 8) * 3) break;
+      units = next;
+      end += c.length;
     }
-    pieces.push({ role: m.role, content: piece });
-    for (const part of pieces) {
-      const cost = messageTokens(part);
-      if (batch.length && used + cost > limit) { batches.push(batch); batch = []; used = 0; }
-      batch.push(part); used += cost;
-    }
+    batch.push({ role: m.role, content: m.content.slice(0, end) });
+    if (end < m.content.length) break;
+    left -= 8 + Math.ceil(units / 3);
   }
-  if (batch.length) batches.push(batch);
-  return batches;
+  return batch;
 }
 
 export function validSummary(summary: ContextSummaryState | null | undefined, length: number): ContextSummaryState | null {
