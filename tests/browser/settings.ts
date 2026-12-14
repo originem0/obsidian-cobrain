@@ -139,10 +139,15 @@ w.runSettingsTests = async () => {
     click("编辑对话提示词"); click("恢复默认"); click("保存"); await tick();
     assert(plugin.settings.tutorPrompt === DEFAULT_SETTINGS.tutorPrompt, "Reset prompt failed");
     Platform.isMobile = true; w.openSettingsTest(); click("配置嵌入模型");
-    assert(editor().querySelector<HTMLInputElement>('[name="cobrain-embed-model"]')!.disabled, "Mobile model writable");
-    fill("model", "forbidden"); click("应用"); await tick();
-    assert(embedResets === 0 && !plugin.settings.embedModel, "Mobile changed model");
-    click("取消");
-    return ["four sections", "manual model survives failed discovery", "key storage disclosure", "unlisted Voyage test", "index change consent", "dimension mismatch", "key rotation", "address cancellation", "search and choose a candidate", "late test invalidation", "rerank opt-in and isolation", "prompt editor save, reset and cancel", "mobile read-only guard"];
+    const mobileUrl = editor().querySelector<HTMLInputElement>('[name="cobrain-embed-url"]')!;
+    const mobileModel = editor().querySelector<HTMLInputElement>('[name="cobrain-embed-model"]')!;
+    assert(!mobileUrl.disabled && !mobileModel.disabled, "Mobile endpoint fields should be editable");
+    assert(editor().textContent?.includes("手机不会清理同步分片"), "Missing mobile index notice");
+    fill("url", "https://mobile.example.test/v1"); fill("key", "mobile-key");
+    fill("model", "voyage/mobile-model"); click("应用"); await tick();
+    assert(plugin.settings.embedBaseUrl === "https://mobile.example.test/v1" && plugin.settings.embedKey === "mobile-key"
+      && plugin.settings.embedModel === "voyage/mobile-model", "Mobile endpoint changes not saved");
+    assert(embedResets === 1, "Mobile identity change should invalidate the in-memory index");
+    return ["four sections", "manual model survives failed discovery", "key storage disclosure", "unlisted Voyage test", "index change consent", "dimension mismatch", "key rotation", "address cancellation", "search and choose a candidate", "late test invalidation", "rerank opt-in and isolation", "prompt editor save, reset and cancel", "mobile embedding endpoint editing"];
   } finally { delete w.mockEndpoint; w.closeSettingsTest(); Platform.isMobile = previousMobile; }
 };

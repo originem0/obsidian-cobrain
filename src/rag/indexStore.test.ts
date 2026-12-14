@@ -80,3 +80,18 @@ test("懒加载前删除文件时清理旧版单文件索引，移动端只读",
   await disk(false).removeFile("a.md");
   expect(adapter.remove).toHaveBeenCalledWith(legacy);
 });
+
+test("移动端清空索引为 no-op，保留同步分片", async () => {
+  const adapter = {
+    exists: jest.fn(async () => true),
+    remove: jest.fn(),
+    rmdir: jest.fn(),
+  };
+  const disk = new IndexStore(mockApp(adapter), { id: "cobrain" } as any, new VectorStore(), true);
+
+  await disk.clearAll();
+
+  expect(adapter.exists).not.toHaveBeenCalled();
+  expect(adapter.remove).not.toHaveBeenCalled();
+  expect(adapter.rmdir).not.toHaveBeenCalled();
+});

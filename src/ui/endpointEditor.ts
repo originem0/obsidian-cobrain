@@ -27,9 +27,9 @@ export function editEndpoint(plugin: CobrainPlugin, kind: EndpointKind, previous
       root.addClass("cobrain-editor");
       this.setTitle(title);
       if (kind === "embed") root.createEl("p", { cls: "cobrain-endpoint-warning", text: mobileEmbed
-        ? "手机读取桌面索引。请在桌面更换地址或模型。"
+        ? "手机只读取索引。更换地址或模型后，旧索引会停用，需在桌面重建；手机不会清理同步分片。"
         : "建立索引会将允许范围内的笔记全文分块发送到此地址。" });
-      if (kind !== "chat" && !mobileEmbed) {
+      if (kind !== "chat") {
         const source = kind === "embed" ? "chat" : "embed";
         const [label, fromUrl, fromKey] = endpoints[source];
         root.createEl("button", { text: "复用" + label + "的地址和密钥" }).onclick = () => {
@@ -56,7 +56,6 @@ export function editEndpoint(plugin: CobrainPlugin, kind: EndpointKind, previous
       };
       const model = field("model", "模型名称", original.model, "可直接输入模型 ID，或刷新列表后搜索。测试仅发送示例内容。");
       model.placeholder = "输入或选择模型";
-      url.disabled = model.disabled = mobileEmbed;
       let options: string[] = [];
       // 使用宿主的候选弹层，让桌面与移动 WebView 共用键盘导航和主题。
       this.suggestions = new class extends AbstractInputSuggest<string> {
@@ -153,9 +152,8 @@ export function editEndpoint(plugin: CobrainPlugin, kind: EndpointKind, previous
       const apply = footer.createEl("button", { text: "应用", cls: "mod-cta" });
       const save = async () => {
         const reset = changedIdentity(), ticket = revision;
-        if (mobileEmbed && (reset || url.value.trim() !== original.url)) return;
         let clear = false;
-        if (reset) {
+        if (reset && !mobileEmbed) {
           const { files, legacy, dimension } = await plugin.indexSummary();
           if (this.closed || ticket !== revision) return;
           clear = !!(files || legacy || dimension);
@@ -175,7 +173,8 @@ export function editEndpoint(plugin: CobrainPlugin, kind: EndpointKind, previous
           throw e;
         }
         this.close();
-        try { if (clear) await plugin.resetIndexForEmbedModelChange(); }
+        // 移动端只读索引目录。身份变更仍需清除内存快照，避免继续查询旧模型的向量。
+        try { if (reset) await plugin.resetIndexForEmbedModelChange(); }
         finally { applied(verified); }
       };
       apply.onclick = () => {

@@ -1,5 +1,5 @@
 import { App, TFile, Notice } from "obsidian";
-import type { Embedder } from "./embedder";
+import { IndexRateLimitError, type Embedder } from "./embedder";
 import { VectorStore } from "./vectorStore";
 import { chunkMarkdown } from "./chunker";
 import { fnv1a64 } from "../util/hash";
@@ -9,7 +9,7 @@ import { indexConfig, allowedIndexPath, type IndexScopeSettings } from "./scope"
 export type IndexFileResult = "saved" | "removed" | "unchanged";
 export interface IndexFailure { path: string; message: string; at: number; }
 
-// 全量重建的文件间并发度：4 路在「明显快于串行」与「不打爆嵌入端点限流」之间取平衡
+// 文件并发允许读写与网络请求重叠。发送频率由嵌入端点统一控制。
 export const REINDEX_CONCURRENCY = 4;
 export interface IndexStatus {
   running: boolean;
@@ -112,6 +112,7 @@ export class Indexer {
     if (this.running) { new Notice("索引正在进行中，请稍候…"); return; }
     this.running = true;
     let notice: Notice | undefined;
+    let timer: number | undefined;
     try {
       const active = this.guard();
       const files = this.app.vault.getMarkdownFiles().filter(f => shouldIndexPath(f.path, this.settings));
@@ -123,9 +124,20 @@ export class Indexer {
       let done = 0;
       let failed = 0;
       let cursor = 0;
+      let stopped: IndexRateLimitError | undefined;
       notice = new Notice("索引中… 0/" + files.length, 0);
+      let lastMessage = "";
+      const progress = () => {
+        const seconds = Math.ceil(((this.embedder.cooldownUntil ?? 0) - Date.now()) / 1000);
+        const prefix = seconds > 0 ? `嵌入限流，${seconds} 秒后自动续建` : "索引中…";
+        const message = `${prefix} ${done}/${files.length}`;
+        if (message !== lastMessage) notice?.setMessage(message);
+        lastMessage = message;
+      };
+      if (this.embedder.cooldownUntil !== undefined) timer = window.setInterval(progress, 1000);
       const worker = async (): Promise<void> => {
         for (;;) {
+          if (stopped) return;
           const f = files[cursor++];
           if (!f || !active()) return;
           try {
@@ -133,21 +145,28 @@ export class Indexer {
           } catch (e) {
             failed++;
             this.recordFailure(f.path, e);
+            // 持续限流是整个端点的问题，避免把队列里的每一篇都记成失败。
+            if (e instanceof IndexRateLimitError) { stopped = e; return; }
             console.error(`索引失败：${f.path}`, e);
           }
           done++;
-          notice?.setMessage(`索引中… ${done}/${files.length}`);
+          progress();
         }
       };
       const results = await Promise.allSettled(Array.from({ length: Math.min(REINDEX_CONCURRENCY, files.length) }, worker));
       for (const result of results) if (result.status === "rejected") throw result.reason;
       if (!active()) return;
+      if (stopped) {
+        new Notice(`索引已停止，已保留进度。${stopped.message}再次重建会跳过已完成的笔记。`, 10000);
+        return;
+      }
       await persist.finalize(embedModel);
       this.lastFullReindexAt = Date.now();
       new Notice(
         failed ? `索引完成：${files.length} 篇，${failed} 篇失败（见控制台）` : `索引完成：${files.length} 篇`,
       );
     } finally {
+      if (timer !== undefined) window.clearInterval(timer);
       this.running = false;
       notice?.hide();
     }

@@ -1,6 +1,6 @@
 import { requestUrl } from "obsidian";
 import { withTimeout } from "../util/withTimeout";
-import type { Embedder } from "./embedder";
+import { IndexRateLimitError, type Embedder } from "./embedder";
 import type { CobrainSettings } from "../settings";
 
 // 嵌入超时 60s。requestUrl 不可中止，超时仅解锁 UI。
@@ -16,6 +16,40 @@ function normalize(v: number[]): number[] {
 
 function sleep(ms: number): Promise<void> {
   return new Promise(r => window.setTimeout(r, ms));
+}
+
+const START_INTERVAL_MS = 350;
+const MAX_COOLDOWN_MS = 300_000;
+const MAX_RETRIES = 3;
+
+function retryDelay(headers: Record<string, string> = {}): number {
+  const value = Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1]?.trim();
+  if (!value) return 60_000;
+  if (/^\d+$/.test(value)) return Math.max(1000, Number(value) * 1000);
+  const ms = Date.parse(value) - Date.now();
+  return ms > 0 ? Math.max(1000, ms) : 60_000;
+}
+
+// 同一端点和密钥下，所有文件和查询共用发送节奏。只错开发送时间，响应仍可并发。
+class RequestPacer {
+  next = 0;
+  until = 0;
+  interval = START_INTERVAL_MS;
+  rounds = 0;
+  stopped = false;
+
+  constructor(readonly url: string, readonly key: string) {}
+
+  limit(delay: number): void {
+    const now = Date.now();
+    // 同一轮在途请求可能陆续收到 429，只计算一次退避，保留最晚恢复时间。
+    if (now >= this.until) {
+      this.rounds++;
+      this.interval = Math.min(5000, this.interval * 2);
+    }
+    this.until = Math.max(this.until, now + delay);
+    if (this.rounds > MAX_RETRIES || delay > MAX_COOLDOWN_MS) this.stopped = true;
+  }
 }
 
 export function parseEmbeddingResponse(json: unknown, expectedCount: number): number[][] {
@@ -73,33 +107,59 @@ export function parseEmbeddingResponse(json: unknown, expectedCount: number): nu
 // OpenAI 兼容的云端 embeddings。用 Obsidian requestUrl（免 CORS）异步调用，不占用主线程。
 // 持有 settings 引用，调用时读最新 baseUrl/key/model（改设置即时生效）。
 export class ApiEmbedder implements Embedder {
+  private pacer?: RequestPacer;
   constructor(private settings: CobrainSettings, private active: () => boolean = () => true) {}
 
-  private async embed(inputs: string[], valid?: () => boolean): Promise<number[][]> {
+  get cooldownUntil(): number { return this.pacer?.until ?? 0; }
+
+  private async embed(inputs: string[], valid?: () => boolean, query = false): Promise<number[][]> {
     const url = `${this.settings.embedBaseUrl.replace(/\/+$/, "")}/embeddings`;
-    const maxRetries = 3;
-    for (let attempt = 0; ; attempt++) {
-      if (!this.active() || (valid && !valid())) throw new Error("索引任务已取消。");
+    const { embedKey: key, embedModel: model } = this.settings;
+    if (this.pacer?.url !== url || this.pacer.key !== key) this.pacer = new RequestPacer(url, key);
+    const pace = this.pacer;
+    // 重建可能持续几分钟，交互检索不能一直等其他文件让出时隙。
+    const queryDeadline = Date.now() + 1000;
+    let errors = 0, limited = 0;
+    for (;;) {
+      if (!this.active() || (valid && !valid()) || pace !== this.pacer) throw new Error("索引任务已取消。");
+      const now = Date.now();
+      if (now < pace.until && (query || pace.stopped)) {
+        throw new IndexRateLimitError(`嵌入接口限流（429），请在 ${Math.ceil((pace.until - now) / 1000)} 秒后重试。`);
+      }
+      const wait = Math.max(pace.until, pace.next) - now;
+      if (wait > 0) {
+        if (query && now + wait > queryDeadline) throw new Error("嵌入请求繁忙。");
+        // 等待期间可随时撤销范围、改名或卸载。醒来后重新争取发送时隙。
+        await sleep(Math.min(wait, 500));
+        continue;
+      }
+      if (pace.stopped) { pace.stopped = false; pace.rounds = 0; }
+      if (now - pace.next >= 60_000 && now - pace.until >= 60_000) pace.interval = START_INTERVAL_MS;
+      pace.next = now + pace.interval;
       const res = await withTimeout(
         requestUrl({
           url,
           method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.settings.embedKey}` },
-          body: JSON.stringify({ model: this.settings.embedModel, input: inputs }),
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+          body: JSON.stringify({ model, input: inputs }),
           throw: false,
         }),
         EMBED_TIMEOUT_MS,
         "嵌入 API",
       );
       if (res.status === 200) {
+        if (now >= pace.until) pace.rounds = 0;
         return parseEmbeddingResponse(res.json, inputs.length);
       }
-      // 429（限流）/ 5xx（服务端抖动）退避重试；其它 4xx 是请求本身的问题，重试无意义，直接抛
-      const retryable = res.status === 429 || res.status >= 500;
-      if (!retryable || attempt >= maxRetries) {
+      if (res.status === 429) {
+        pace.limit(retryDelay(res.headers));
+        if (++limited > MAX_RETRIES) pace.stopped = true;
+        continue;
+      }
+      if (res.status < 500 || errors >= MAX_RETRIES) {
         throw new Error(`embeddings API ${res.status}: ${(res.text || "").slice(0, 200)}`);
       }
-      await sleep(1000 * 2 ** attempt); // 1s → 2s → 4s
+      await sleep(1000 * 2 ** errors++);
     }
   }
 
@@ -113,6 +173,6 @@ export class ApiEmbedder implements Embedder {
   }
 
   async embedQuery(text: string, valid?: () => boolean): Promise<number[]> {
-    return (await this.embed([text], valid))[0];
+    return (await this.embed([text], valid, true))[0];
   }
 }

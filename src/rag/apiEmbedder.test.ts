@@ -1,5 +1,9 @@
 jest.mock("obsidian", () => ({
   requestUrl: jest.fn(),
+  Notice: class {
+    setMessage() { return this; }
+    hide() {}
+  },
 }), { virtual: true });
 
 import { requestUrl } from "obsidian";
@@ -74,4 +78,128 @@ test.each(["disable", "unload", "endpoint", "rename", "exclude", "retry"])("65 �
     expect(await pending).toBe("removed");
     expect(api).toHaveBeenCalledTimes(1);
   } finally { jest.useRealTimers(); }
+});
+
+describe("嵌入请求限速", () => {
+  const api = requestUrl as jest.Mock;
+  const settings = { indexEnabled: true, indexIncludeFolders: ".", indexExcludeFolders: "", embedBaseUrl: "test", embedModel: "m" } as CobrainSettings;
+  const ok = { status: 200, json: { data: [{ embedding: [1] }] } };
+  beforeEach(() => {
+    (globalThis as any).window = globalThis;
+    jest.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    api.mockReset().mockResolvedValue(ok);
+  });
+  afterEach(() => { jest.useRealTimers(); });
+
+  test("四路并发共享默认一分钟冷却，检索立即降级，恢复后错开续建", async () => {
+    const embedder = new ApiEmbedder(settings);
+    api.mockResolvedValueOnce({ status: 429 });
+    const pending = Promise.all(["a", "b", "c", "d"].map(t => embedder.embedDocuments([t])));
+    await jest.advanceTimersByTimeAsync(59_999);
+    await expect(embedder.embedQuery("query")).rejects.toThrow("429");
+    expect(api).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(api).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(699);
+    expect(api).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(await pending).toEqual([[[1]], [[1]], [[1]], [[1]]]);
+    expect(api.mock.calls.map(([req]) => JSON.parse(req.body).input[0]).sort()).toEqual(["a", "a", "b", "c", "d"]);
+  });
+
+  test("多个在途 429 取最长等待时间，支持大小写不同的 Retry-After 和日期", async () => {
+    const embedder = new ApiEmbedder(settings);
+    const date = new Date(Date.now() + 5000).toUTCString();
+    api.mockImplementationOnce(() => new Promise(resolve => window.setTimeout(() => resolve({
+      status: 429, headers: { "retry-after": "2" },
+    }), 550))).mockResolvedValueOnce({ status: 429, headers: { "Retry-After": date } });
+    const pending = Promise.all([embedder.embedDocuments(["a"]), embedder.embedDocuments(["b"])]);
+    await jest.advanceTimersByTimeAsync(4999);
+    expect(api).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(701);
+    expect(api).toHaveBeenCalledTimes(4);
+    await pending;
+  });
+
+  test("长笔记只补限流的批次，保留前 64 块", async () => {
+    const embedder = new ApiEmbedder(settings);
+    api.mockResolvedValueOnce({ status: 200, json: { data: Array(64).fill({ embedding: [1] }) } })
+      .mockResolvedValueOnce({ status: 429, headers: { "Retry-After": "2" } });
+    const pending = embedder.embedDocuments(Array(65).fill("text"));
+    await jest.advanceTimersByTimeAsync(2350);
+    expect(await pending).toHaveLength(65);
+    expect(api.mock.calls.map(([req]) => JSON.parse(req.body).input.length)).toEqual([64, 1, 1]);
+  });
+
+  test("持续限流时整轮停止并保留进度，手动续建跳过已成功文件", async () => {
+    const files = Array.from({ length: 12 }, (_, i) => ({ path: i + ".md", stat: { mtime: 1 } }));
+    const vault = { getMarkdownFiles: () => files, cachedRead: jest.fn(async (f: { path: string }) => f.path) };
+    const store = new VectorStore();
+    const indexer = new Indexer({ vault } as any, new ApiEmbedder(settings), store, settings);
+    const persist = { saveFile: jest.fn(), finalize: jest.fn() } as any;
+    api.mockResolvedValueOnce(ok).mockResolvedValue({ status: 429, headers: { "Retry-After": "3" } });
+    const pending = indexer.reindexAll(persist, "m");
+    await jest.advanceTimersByTimeAsync(11_000);
+    await pending;
+    expect(api).toHaveBeenCalledTimes(5);
+    expect(store.allPaths()).toEqual(["0.md"]);
+    expect(indexer.getStatus().lastFullReindexAt).toBeNull();
+    expect(vault.cachedRead).toHaveBeenCalledTimes(5);
+    expect(jest.getTimerCount()).toBe(0);
+    api.mockResolvedValue(ok);
+    await jest.advanceTimersByTimeAsync(3000);
+    const next = indexer.reindexAll(persist, "m");
+    await jest.advanceTimersByTimeAsync(65_000);
+    await next;
+    expect(api).toHaveBeenCalledTimes(16);
+    expect(store.allPaths()).toHaveLength(12);
+    expect(indexer.getStatus().failures).toEqual([]);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test("310 篇重建遇到每分钟 120 次的模拟限流，自动降速后全部落盘", async () => {
+    const files = Array.from({ length: 310 }, (_, i) => ({ path: i + ".md", stat: { mtime: 1 } }));
+    const vault = { getMarkdownFiles: () => files, cachedRead: async (f: { path: string }) => f.path };
+    const store = new VectorStore();
+    const indexer = new Indexer({ vault } as any, new ApiEmbedder(settings), store, settings);
+    const persist = { saveFile: jest.fn(), finalize: jest.fn() };
+    let recent: number[] = [];
+    api.mockImplementation(async () => {
+      const now = Date.now();
+      recent = recent.filter(t => t > now - 60_000);
+      if (recent.length >= 120) return { status: 429 };
+      recent.push(now);
+      return ok;
+    });
+    const pending = indexer.reindexAll(persist as any, "m");
+    await jest.advanceTimersByTimeAsync(300_000);
+    await pending;
+    expect(api).toHaveBeenCalledTimes(311);
+    expect(persist.saveFile).toHaveBeenCalledTimes(310);
+    expect(store.allPaths()).toHaveLength(310);
+    expect(indexer.getStatus().failures).toEqual([]);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test("超长冷却不提前重发，切换地址可直接请求", async () => {
+    const config = { ...settings };
+    const embedder = new ApiEmbedder(config);
+    api.mockResolvedValueOnce({ status: 429, headers: { "Retry-After": "3600" } });
+    await expect(embedder.embedDocuments(["a"])).rejects.toThrow("3600");
+    await expect(embedder.embedDocuments(["b"])).rejects.toThrow("429");
+    expect(api).toHaveBeenCalledTimes(1);
+    config.embedBaseUrl = "other";
+    await expect(embedder.embedDocuments(["c"])).resolves.toEqual([[1]]);
+    expect(api.mock.calls[1][0].url).toBe("other/embeddings");
+  });
+
+  test("鉴权错误不重试，服务端错误沿用短退避", async () => {
+    const embedder = new ApiEmbedder(settings);
+    api.mockResolvedValueOnce({ status: 401 }).mockResolvedValueOnce({ status: 503 });
+    await expect(embedder.embedDocuments(["a"])).rejects.toThrow("401");
+    const pending = embedder.embedDocuments(["b"]);
+    await jest.advanceTimersByTimeAsync(1350);
+    expect(await pending).toEqual([[1]]);
+    expect(api).toHaveBeenCalledTimes(3);
+  });
 });
