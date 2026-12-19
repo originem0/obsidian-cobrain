@@ -126,6 +126,7 @@ export function editEndpoint(plugin: CobrainPlugin, kind: EndpointKind, previous
             if (!changedIdentity() && summary.files && summary.dimension && dim !== summary.dimension) {
               throw new Error("返回 " + dim + " 维，与已有索引的 " + summary.dimension + " 维不符，请在桌面清空并重建索引。");
             }
+            if (base === s.embedBaseUrl && secret === s.embedKey && id === s.embedModel) plugin.resumeAutoIndex();
             message = "验证成功 · " + dim + " 维";
           } else {
             await rerank({ rerankEnabled: true, rerankBaseUrl: base, rerankKey: secret, rerankModel: id },

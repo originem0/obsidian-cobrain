@@ -1,4 +1,9 @@
 export class IndexRateLimitError extends Error {}
+export class IndexEndpointError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
 
 export interface Embedder {
   readonly cooldownUntil?: number;

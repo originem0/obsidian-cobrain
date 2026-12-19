@@ -2,6 +2,7 @@ import { fnv1a64 } from "./util/hash";
 import { Plugin, Notice, TFile, TFolder, Modal, App, debounce, Platform, Editor, MarkdownFileInfo, WorkspaceLeaf, requireApiVersion } from "obsidian";
 import { CobrainSettings, CobrainSettingTab, normalizeSettingsData } from "./settings";
 import { ApiEmbedder } from "./rag/apiEmbedder";
+import { IndexEndpointError } from "./rag/embedder";
 import { VectorStore, type QueryHit } from "./rag/vectorStore";
 import { Indexer, shouldIndexPath } from "./rag/indexer";
 import { rerank } from "./rag/rerank";
@@ -17,6 +18,8 @@ import { SessionStore } from "./chat/sessionStore";
 import { newSession, migrateLegacyDrafts, randomId, validSessionId, type ChatSession, type MaterialReference } from "./chat/session";
 import { RetrievalModal } from "./ui/retrievalModal";
 export type { SavedNoteState, ContextSummaryState } from "./chat/session";
+
+export const AUTO_INDEX_IDLE_MS = 30_000;
 
 const endpoints = [
   ["llmBaseUrl", "llmKey", "chat"],
@@ -460,7 +463,11 @@ export default class CobrainPlugin extends Plugin {
   private invalidateIndex(): void {
     this.indexEpoch++;
     this.indexer.invalidate();
-    for (const path of this.modifyTimers.keys()) this.clearModifyTimer(path);
+    if (!this.settings.indexEnabled) this.indexer.resume();
+    for (const path of [...this.modifyTimers.keys()]) this.clearModifyTimer(path);
+  }
+  resumeAutoIndex(): void {
+    this.indexer?.resume();
   }
   async whenIndexReady(): Promise<void> {
     if (this.disposed || !this.settings.indexEnabled) return;
@@ -508,6 +515,7 @@ export default class CobrainPlugin extends Plugin {
   }
   async resetIndexForEmbedModelChange(): Promise<void> {
     this.invalidateIndex();
+    this.indexer.resume();
     await this.enqueueIndexOperation(async () => { this.store.deserialize(null); await this.indexStore.clearAll(); });
     await this.dropLegacyIndex();
     this.indexReady = null;
@@ -605,16 +613,27 @@ export default class CobrainPlugin extends Plugin {
     }).open();
   }
   private scheduleReindex(file: TFile): void {
-    if (!shouldIndexPath(file.path, this.settings) || this.embedConfigProblem()) return;
+    if (!shouldIndexPath(file.path, this.settings) || this.embedConfigProblem() || this.indexer.pausedReason()) return;
     const path = file.path, valid = this.indexGuard();
     this.clearModifyTimer(path);
     this.modifyTimers.set(path, window.setTimeout(() => {
       this.modifyTimers.delete(path);
-      if (!valid() || file.path !== path) return;
+      if (!valid() || file.path !== path || this.indexer.pausedReason()) return;
       void this.whenIndexReady().then(() => this.enqueueIndexOperation(async () => {
-        if (valid() && file.path === path) await this.indexer.onModify(file, this.indexStore);
-      })).catch(e => { this.indexer.recordFailure(path, e); this.reportError(e); });
-    }, 2500));
+        if (valid() && file.path === path && !this.indexer.pausedReason()) await this.indexer.onModify(file, this.indexStore);
+      })).catch(e => {
+        this.indexer.recordFailure(path, e);
+        if (e instanceof IndexEndpointError) {
+          for (const pending of [...this.modifyTimers.keys()]) this.clearModifyTimer(pending);
+          if (this.indexer.pause(e.message)) {
+            console.error("Cobrain", e);
+            new Notice(`自动索引已暂停：${e.message}。修复嵌入配置或充值后，请手动重建索引以恢复。`, 10000);
+          }
+          return;
+        }
+        this.reportError(e);
+      });
+    }, AUTO_INDEX_IDLE_MS));
   }
   private clearModifyTimer(path: string): void {
     const timer = this.modifyTimers.get(path);
@@ -651,6 +670,7 @@ class IndexStatusModal extends Modal {
       running: boolean;
       lastChangedAt: number | null;
       lastFullReindexAt: number | null;
+      pausedReason: string | null;
       failures: IndexFailure[];
     },
   ) { super(app); }
@@ -658,11 +678,14 @@ class IndexStatusModal extends Modal {
   onOpen() {
     const { contentEl } = this;
     const fmt = (ts: number | null) => ts ? new Date(ts).toLocaleString() : "本次启动后暂无记录";
+    const state = this.status.running
+      ? "正在索引"
+      : this.status.pausedReason ? `自动索引已暂停（${this.status.pausedReason}）` : "空闲";
     contentEl.createEl("h3", { text: "索引状态" });
     contentEl.createEl("p", {
       text: Platform.isMobile ? "本设备：移动端（只读检索，不写索引）" : "本设备：桌面端（索引写入方）",
     });
-    contentEl.createEl("p", { text: `状态：${this.status.running ? "正在索引" : "空闲"}` });
+    contentEl.createEl("p", { text: `状态：${state}` });
     contentEl.createEl("p", { text: `嵌入模型：${this.status.embedModel}` });
     contentEl.createEl("p", { text: `已索引笔记：${this.status.indexedFiles} 篇` });
     contentEl.createEl("p", { text: `分片数量：${this.status.chunks} 个` });

@@ -1,3 +1,4 @@
+const noticeMessages: string[] = [];
 jest.mock("obsidian", () => ({
   Plugin: class {
     app: any; manifest: any;
@@ -5,14 +6,17 @@ jest.mock("obsidian", () => ({
     loadData = jest.fn(async () => ({})); saveData = jest.fn(async () => undefined);
     addSettingTab = jest.fn(); registerView = jest.fn(); registerEvent = jest.fn(); addRibbonIcon = jest.fn(); addCommand = jest.fn();
   },
-  requestUrl: jest.fn(), PluginSettingTab: class {}, Setting: class {}, Notice: class {}, TFile: class {}, TFolder: class {},
+  requestUrl: jest.fn(), PluginSettingTab: class {}, Setting: class {},
+  Notice: class { constructor(message?: string) { if (typeof message === "string") noticeMessages.push(message); } },
+  TFile: class {}, TFolder: class {},
   Component: class {}, Modal: class {}, FuzzySuggestModal: class {}, Menu: class {},
   ItemView: class { constructor(public leaf: any) {} }, WorkspaceLeaf: class {}, MarkdownRenderer: {},
   Platform: { isMobile: false }, debounce: (fn: any) => Object.assign(fn, { cancel: jest.fn() }),
   normalizePath: (p: string) => p.replace(/\\/g, "/"), requireApiVersion: jest.fn(() => false),
 }), { virtual: true });
 import { App, TFile, Platform, requireApiVersion, requestUrl } from "obsidian";
-import CobrainPlugin from "./main";
+import CobrainPlugin, { AUTO_INDEX_IDLE_MS } from "./main";
+import { IndexEndpointError } from "./rag/embedder";
 import { ChatView } from "./ui/chatView";
 import { IndexStore } from "./rag/indexStore";
 import { fnv1a64 } from "./util/hash";
@@ -54,7 +58,7 @@ async function fixture(data: unknown = {}, deviceStorage = new Map<string, unkno
   await plugin.onload();
   return { plugin, app, leaves, files, docA, docB, events, vaultEvents, activate: (file: typeof docA) => { active = file; events["file-open"]?.(file); } };
 }
-afterEach(() => { (Platform as any).isMobile = false; jest.restoreAllMocks(); });
+afterEach(() => { (Platform as any).isMobile = false; noticeMessages.length = 0; jest.restoreAllMocks(); jest.useRealTimers(); });
 test("普通启动和新建会话不加载向量索引", async () => {
   const load = jest.spyOn(IndexStore.prototype, "load");
   const { plugin } = await fixture(); await plugin.createSession();
@@ -304,4 +308,50 @@ test("移动端只向重排服务发送已与本地原文核对的分片", async
   const hits = await plugin.searchNotes("问题", { mode: "vault" });
   expect(JSON.parse(rank.mock.calls[0][0].body).documents).toEqual(["正文1", "正文2"]);
   expect(hits.map(hit => hit.text)).toEqual(["正文2", "正文1"]);
+});
+
+test("自动索引等待较长静默期；遇 402/401/403 端点错误暂停并只提示一次，修改密钥后恢复", async () => {
+  jest.useFakeTimers();
+  const { plugin, docA, docB, vaultEvents } = await fixture({
+    sessionsMigrated: true,
+    settings: {
+      indexEnabled: true, indexIncludeFolders: ".", embedBaseUrl: "https://embed.test/v1",
+      embedKey: "bad-key", embedModel: "embed-m",
+    },
+  });
+  (plugin as any).indexReady = Promise.resolve();
+  const onModify = jest.spyOn(plugin.indexer, "onModify")
+    .mockRejectedValueOnce(new IndexEndpointError("embeddings API 402: 余额不足", 402))
+    .mockResolvedValue("saved");
+  const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+
+  vaultEvents.modify(docA);
+  await jest.advanceTimersByTimeAsync(AUTO_INDEX_IDLE_MS - 1000);
+  expect(onModify).not.toHaveBeenCalled();
+
+  // 静默期前再次打字会重置计时，不提前触发
+  vaultEvents.modify(docA);
+  await jest.advanceTimersByTimeAsync(AUTO_INDEX_IDLE_MS - 1000);
+  expect(onModify).not.toHaveBeenCalled();
+
+  // 同时在队列里挂起另一篇笔记，首篇遇 402 后应清掉待发定时器且只弹一次提示
+  vaultEvents.modify(docB);
+  await jest.advanceTimersByTimeAsync(1000);
+  expect(onModify).toHaveBeenCalledTimes(1);
+  expect(plugin.indexer.pausedReason()).toContain("402");
+  expect(noticeMessages.filter(m => m.includes("自动索引已暂停"))).toHaveLength(1);
+
+  // 后续继续编辑不再触发嵌入，也不再重复弹窗
+  vaultEvents.modify(docA);
+  vaultEvents.modify(docB);
+  await jest.advanceTimersByTimeAsync(AUTO_INDEX_IDLE_MS * 2);
+  expect(onModify).toHaveBeenCalledTimes(1);
+  expect(noticeMessages.filter(m => m.includes("自动索引已暂停"))).toHaveLength(1);
+
+  // 更换密钥后自动解除暂停
+  plugin.settings.embedKey = "good-key";
+  vaultEvents.modify(docA);
+  await jest.advanceTimersByTimeAsync(AUTO_INDEX_IDLE_MS);
+  expect(onModify).toHaveBeenCalledTimes(2);
+  expect(errorSpy).toHaveBeenCalledTimes(1);
 });

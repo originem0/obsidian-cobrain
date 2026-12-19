@@ -1,5 +1,5 @@
 import { App, TFile, Notice } from "obsidian";
-import { IndexRateLimitError, type Embedder } from "./embedder";
+import { IndexEndpointError, IndexRateLimitError, type Embedder } from "./embedder";
 import { VectorStore } from "./vectorStore";
 import { chunkMarkdown } from "./chunker";
 import { fnv1a64 } from "../util/hash";
@@ -15,6 +15,7 @@ export interface IndexStatus {
   running: boolean;
   lastChangedAt: number | null;
   lastFullReindexAt: number | null;
+  pausedReason: string | null;
   failures: IndexFailure[];
 }
 
@@ -24,6 +25,7 @@ export class Indexer {
   private running = false; // 防「重建索引」重入：两个全量重建并发会互踩 store 与分片写
   private lastChangedAt: number | null = null;
   private lastFullReindexAt: number | null = null;
+  private paused: { reason: string; endpoint: string } | null = null;
   private failures: IndexFailure[] = [];
   constructor(
     private app: App,
@@ -67,8 +69,7 @@ export class Indexer {
     } else {
       const chunks = chunkMarkdown(content);
       if (!chunks.length) return remove();
-      if (!unchanged && this.store.getMtime(path) !== null) await remove();
-      if (!valid()) return "removed";
+      // 新向量落盘成功前保留旧分片，避免嵌入失败或编辑中止时丢失已有索引。
       let vectors: number[][];
       try { vectors = await this.embedder.embedDocuments(chunks.map(c => c.text), valid); }
       catch (e) { if (!valid()) return "removed"; throw e; }
@@ -98,19 +99,41 @@ export class Indexer {
     this.failures = [{ path, message, at: Date.now() }, ...this.failures.filter(f => f.path !== path)].slice(0, 20);
   }
 
+  private endpointKey(): string {
+    return JSON.stringify([this.settings.embedBaseUrl ?? "", this.settings.embedKey ?? "", this.settings.embedModel ?? ""]);
+  }
+
+  pausedReason(): string | null {
+    if (this.paused && this.paused.endpoint !== this.endpointKey()) this.paused = null;
+    return this.paused?.reason ?? null;
+  }
+
+  pause(reason: string): boolean {
+    const endpoint = this.endpointKey();
+    if (this.paused && this.paused.endpoint === endpoint) return false;
+    this.paused = { reason, endpoint };
+    return true;
+  }
+
+  resume(): void {
+    this.paused = null;
+  }
+
   getStatus(): IndexStatus {
     return {
       running: this.running,
       lastChangedAt: this.lastChangedAt,
       lastFullReindexAt: this.lastFullReindexAt,
+      pausedReason: this.pausedReason(),
       failures: [...this.failures],
     };
   }
 
-  // 只并发计算不同文件。失败时保留同内容的已验证分片。
+  // 只并发计算不同文件。新分片落盘成功前保留旧分片。
   async reindexAll(persist: IndexStore, embedModel: string, opts: { force?: boolean } = {}): Promise<void> {
     if (this.running) { new Notice("索引正在进行中，请稍候…"); return; }
     this.running = true;
+    this.resume();
     let notice: Notice | undefined;
     let timer: number | undefined;
     try {
@@ -124,7 +147,7 @@ export class Indexer {
       let done = 0;
       let failed = 0;
       let cursor = 0;
-      let stopped: IndexRateLimitError | undefined;
+      let stopped: IndexRateLimitError | IndexEndpointError | undefined;
       notice = new Notice("索引中… 0/" + files.length, 0);
       let lastMessage = "";
       const progress = () => {
@@ -145,8 +168,8 @@ export class Indexer {
           } catch (e) {
             failed++;
             this.recordFailure(f.path, e);
-            // 持续限流是整个端点的问题，避免把队列里的每一篇都记成失败。
-            if (e instanceof IndexRateLimitError) { stopped = e; return; }
+            // 持续限流与端点级不可恢复错误影响整个端点，避免把队列里的每一篇都记成失败。
+            if (e instanceof IndexRateLimitError || e instanceof IndexEndpointError) { stopped = e; return; }
             console.error(`索引失败：${f.path}`, e);
           }
           done++;
@@ -157,7 +180,12 @@ export class Indexer {
       for (const result of results) if (result.status === "rejected") throw result.reason;
       if (!active()) return;
       if (stopped) {
-        new Notice(`索引已停止，已保留进度。${stopped.message}再次重建会跳过已完成的笔记。`, 10000);
+        if (stopped instanceof IndexEndpointError) {
+          this.pause(stopped.message);
+          new Notice(`索引已暂停，已保留进度。${stopped.message}。修复嵌入配置或充值后，请再次手动重建。`, 10000);
+        } else {
+          new Notice(`索引已停止，已保留进度。${stopped.message}再次重建会跳过已完成的笔记。`, 10000);
+        }
         return;
       }
       await persist.finalize(embedModel);

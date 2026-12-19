@@ -1,6 +1,6 @@
 import { requestUrl } from "obsidian";
 import { withTimeout } from "../util/withTimeout";
-import { IndexRateLimitError, type Embedder } from "./embedder";
+import { IndexEndpointError, IndexRateLimitError, type Embedder } from "./embedder";
 import type { CobrainSettings } from "../settings";
 
 // 嵌入超时 60s。requestUrl 不可中止，超时仅解锁 UI。
@@ -21,6 +21,20 @@ function sleep(ms: number): Promise<void> {
 const START_INTERVAL_MS = 350;
 const MAX_COOLDOWN_MS = 300_000;
 const MAX_RETRIES = 3;
+// 鉴权/计费/权限/路由错误以及明确指向配额或余额耗尽的 4xx（含部分端点以 429 返回 insufficient_quota）
+// 都属于端点级不可恢复错误，继续重试或随编辑反复触发只会持续失败。
+const QUOTA_ERROR_RE = /insufficient[_\s-]?(?:quota|balance|credit|funds)|quota[_\s-]?exceeded|billing[_\s-]?hard[_\s-]?limit|余额不足|额度不足|欠费/i;
+
+function responseBody(res: { text?: string; json?: unknown }): string {
+  if (typeof res.text === "string" && res.text) return res.text;
+  try { return res.json ? JSON.stringify(res.json) : ""; }
+  catch { return ""; }
+}
+
+function isUnrecoverableEndpointError(status: number, body: string): boolean {
+  if (status === 401 || status === 402 || status === 403 || status === 404) return true;
+  return status >= 400 && status < 500 && QUOTA_ERROR_RE.test(body);
+}
 
 function retryDelay(headers: Record<string, string> = {}): number {
   const value = Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1]?.trim();
@@ -151,13 +165,17 @@ export class ApiEmbedder implements Embedder {
         if (now >= pace.until) pace.rounds = 0;
         return parseEmbeddingResponse(res.json, inputs.length);
       }
+      const body = responseBody(res);
+      if (isUnrecoverableEndpointError(res.status, body)) {
+        throw new IndexEndpointError(`embeddings API ${res.status}: ${body.slice(0, 200)}`, res.status);
+      }
       if (res.status === 429) {
         pace.limit(retryDelay(res.headers));
         if (++limited > MAX_RETRIES) pace.stopped = true;
         continue;
       }
       if (res.status < 500 || errors >= MAX_RETRIES) {
-        throw new Error(`embeddings API ${res.status}: ${(res.text || "").slice(0, 200)}`);
+        throw new Error(`embeddings API ${res.status}: ${body.slice(0, 200)}`);
       }
       await sleep(1000 * 2 ** errors++);
     }

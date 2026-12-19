@@ -6,6 +6,7 @@ jest.mock("obsidian", () => ({
 }), { virtual: true });
 
 import { Indexer, shouldIndexPath, REINDEX_CONCURRENCY } from "./indexer";
+import { IndexEndpointError } from "./embedder";
 import { VectorStore } from "./vectorStore";
 
 test("shouldIndexPath 排除配置目录和隐藏目录片段，但默认不排除 cobrain-note", () => {
@@ -160,6 +161,54 @@ test("相同内容强制重算失败仍能查询，落盘失败可以重试", as
   await indexer.reindexAll(persist as any, "m", { force: true });
   expect((await store.query([1], 1))[0].path).toBe("f0.md");
 });
+test("修改内容后嵌入失败时保留旧分片，新向量落盘后才替换", async () => {
+  const store = new VectorStore();
+  let content = "# 标题\n\n旧正文";
+  const app = { vault: { cachedRead: jest.fn(async () => content) } };
+  const embedDocuments = jest.fn(async () => [[1, 0]]);
+  const persist = { saveFile: jest.fn(async () => undefined), removeFile: jest.fn(async () => undefined) };
+  const indexer = new Indexer(app as any, { embedDocuments } as any, store, { indexEnabled: true, indexIncludeFolders: ".", indexExcludeFolders: "" });
+
+  await indexer.onModify({ path: "a.md", stat: { mtime: 1 } } as any, persist as any);
+  expect(store.getMtime("a.md")).toBe(1);
+  const oldHash = store.getHash("a.md");
+
+  content = "# 标题\n\n新正文";
+  embedDocuments.mockRejectedValueOnce(new IndexEndpointError("embeddings API 402: 余额不足", 402));
+  await expect(indexer.onModify({ path: "a.md", stat: { mtime: 2 } } as any, persist as any)).rejects.toBeInstanceOf(IndexEndpointError);
+  expect(persist.removeFile).not.toHaveBeenCalled();
+  expect(store.getMtime("a.md")).toBe(1);
+  expect(store.getHash("a.md")).toBe(oldHash);
+  expect((await store.query([1, 0], 1))[0].text).toContain("旧正文");
+
+  embedDocuments.mockResolvedValueOnce([[0, 1]]);
+  await indexer.onModify({ path: "a.md", stat: { mtime: 2 } } as any, persist as any);
+  expect(store.getMtime("a.md")).toBe(2);
+  expect(store.getHash("a.md")).not.toBe(oldHash);
+  expect((await store.query([0, 1], 1))[0].text).toContain("新正文");
+});
+
+test("reindexAll 遇端点级不可恢复错误立即停轮并暂停，修改配置或再次重建可恢复", async () => {
+  const settings = { indexEnabled: true, indexIncludeFolders: ".", indexExcludeFolders: "", embedBaseUrl: "u1", embedKey: "k1", embedModel: "m1" };
+  const files = Array.from({ length: 10 }, (_, i) => ({ path: `f${i}.md`, stat: { mtime: 1 } }));
+  const store = new VectorStore();
+  const embedDocuments = jest.fn()
+    .mockResolvedValueOnce([[1, 0]])
+    .mockRejectedValue(new IndexEndpointError("embeddings API 402: payment required", 402));
+  const persist = { saveFile: jest.fn(async () => undefined), removeFile: jest.fn(async () => undefined), finalize: jest.fn(async () => undefined) };
+  const indexer = new Indexer({ vault: { getMarkdownFiles: () => files, cachedRead: async (f: { path: string }) => f.path } } as any,
+    { embedDocuments } as any, store, settings);
+
+  await indexer.reindexAll(persist as any, "m1");
+  expect(store.allPaths()).toEqual(["f0.md"]);
+  expect(indexer.pausedReason()).toContain("402");
+  expect(indexer.getStatus().lastFullReindexAt).toBeNull();
+  expect(embedDocuments.mock.calls.length).toBeLessThanOrEqual(REINDEX_CONCURRENCY + 1);
+
+  settings.embedKey = "k2";
+  expect(indexer.pausedReason()).toBeNull();
+});
+
 test("全库模式也默认排除会话记录及移出目录的会话导出", async () => {
   const settings = { indexEnabled: true, indexIncludeFolders: ".", indexExcludeFolders: "" };
   expect(shouldIndexPath("cobrain-note/会话记录/a.md", settings)).toBe(false);

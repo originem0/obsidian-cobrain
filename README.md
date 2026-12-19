@@ -8,13 +8,13 @@ Cobrain is a text-only thinking partner for documents you choose. Open a note an
 - **Clear attribution.** Materials can be marked as your own notes, external material or AI-generated text, so the model keeps the original author's claims, your judgements and its own suggestions apart.
 - **Reviewable output.** Drafting a note shows an editable title and body before anything is written to the vault. Exporting a conversation keeps every question and answer verbatim. Concept maps and a critique pass are available on demand.
 - **Optional manual retrieval.** When indexing is enabled, desktop sends the contents of eligible notes in chunks to your embedding provider. Manual search sends the query to that provider and combines vector results with local BM25 matches. Optional reranking sends the query and up to 30 candidate excerpts to a separately configured endpoint. Only documents you choose enter the conversation.
-- **Desktop and mobile.** You can configure the embedding endpoint, API key and model on either device. Desktop builds the index and mobile reads the synced copy. If the provider rate-limits indexing, Cobrain pauses requests and retries the affected batch. When the same conversation is edited on two synced devices, compatible changes are merged instead of overwriting each other.
+- **Desktop and mobile.** You can configure the embedding endpoint, API key and model on either device. Desktop builds the index after a 30-second editing idle window, keeps existing shards until new vectors are saved, and mobile reads the synced copy. If the provider rate-limits indexing, Cobrain pauses requests and retries the affected batch; on unrecoverable endpoint errors (such as 401/402/403 or quota exhaustion), auto-indexing pauses after a single notice until configuration is fixed or a manual rebuild runs. When the same conversation is edited on two synced devices, compatible changes are merged instead of overwriting each other.
 
 Cobrain requires Obsidian 1.7.2 or later and an OpenAI-compatible chat endpoint: a base URL, an API key and a model name, which you can type directly. The documents, excerpts and conversation context you attach are sent to the endpoint you configure. By default, the plugin stores API keys in plain text in your vault. Syncing the plugin folder also syncs those keys. On Obsidian 1.11.4 or later, you can switch to Obsidian’s secret storage under Data and Privacy. Model discovery and testing are separate. You can test any model ID even if the provider omits it from the list. The interface and the rest of this guide are in Chinese.
 
 ## 简介
 
-**[下载 Cobrain 0.7.1](https://github.com/originem0/obsidian-cobrain/releases/download/0.7.1/cobrain-0.7.1.zip)** · [发布说明](docs/0.7.1-change-notes.md) · [使用手册](docs/使用手册.md)
+**[下载 Cobrain 0.7.2](https://github.com/originem0/obsidian-cobrain/releases/download/0.7.2/cobrain-0.7.2.zip)** · [发布说明](docs/0.7.2-change-notes.md) · [使用手册](docs/使用手册.md)
 
 Cobrain 围绕你明确选择的文档、选文和问题展开讨论。默认只需要一个文本模型；普通对话不建立索引、不检索全库、不调用嵌入端点。
 
@@ -31,7 +31,7 @@ Cobrain 围绕你明确选择的文档、选文和问题展开讨论。默认只
 
 需要 Obsidian 1.7.2 或更高版本。
 
-从 [GitHub Release](https://github.com/originem0/obsidian-cobrain/releases/tag/0.7.1) 下载 `cobrain-0.7.1.zip`，将 `main.js`、`manifest.json`、`styles.css` 解压到 `<vault>/.obsidian/plugins/cobrain/`，然后在 Obsidian 启用插件。
+从 [GitHub Release](https://github.com/originem0/obsidian-cobrain/releases/tag/0.7.2) 下载 `cobrain-0.7.2.zip`，将 `main.js`、`manifest.json`、`styles.css` 解压到 `<vault>/.obsidian/plugins/cobrain/`，然后在 Obsidian 启用插件。
 
 打开 Cobrain 设置的「对话」，配置服务地址、API Key 和模型名称，点「测试连接」后「应用」。普通对话只需对话模型。
 
@@ -41,7 +41,7 @@ Cobrain 围绕你明确选择的文档、选文和问题展开讨论。默认只
 
 重建遇到限流（HTTP 429）时，插件会显示倒计时并自动续建。如果多次重试后仍未恢复，等冷却结束再点「重建允许范围」，已完成且内容未变的笔记会跳过。详见[限流与续建](docs/使用手册.md#限流与续建)。
 
-从 0.6.4 或 0.7.0 升级可沿用有效索引。只替换这三个文件，保留 `data.json`、`sessions/` 和 `index/`。桌面重新加载插件，移动端同步后重启 Obsidian。旧版草稿会自动迁移，旧数据保留为迁移备份；原样的默认提示词会更新，自定义提示词保留。
+从 0.6.4、0.7.0 或 0.7.1 升级可沿用有效索引。只替换这三个文件，保留 `data.json`、`sessions/` 和 `index/`。桌面重新加载插件，移动端同步后重启 Obsidian。旧版草稿会自动迁移，旧数据保留为迁移备份；原样的默认提示词会更新，自定义提示词保留。
 
 ### 从源码构建
 
@@ -91,4 +91,4 @@ npm run test:ui
 
 ## 版本记录
 
-[0.7.1 手机嵌入配置与索引续建](docs/0.7.1-change-notes.md) · [0.7.0 混合检索与界面改版](docs/0.7.0-change-notes.md) · [0.6.4 会话恢复与索引范围](docs/0.6.4-change-notes.md) · [0.6.3 跨设备合并](docs/0.6.3-change-notes.md) · [全部版本](https://github.com/originem0/obsidian-cobrain/releases)
+[0.7.2 自动索引防抖与端点错误暂停](docs/0.7.2-change-notes.md) · [0.7.1 手机嵌入配置与索引续建](docs/0.7.1-change-notes.md) · [0.7.0 混合检索与界面改版](docs/0.7.0-change-notes.md) · [0.6.4 会话恢复与索引范围](docs/0.6.4-change-notes.md) · [0.6.3 跨设备合并](docs/0.6.3-change-notes.md) · [全部版本](https://github.com/originem0/obsidian-cobrain/releases)

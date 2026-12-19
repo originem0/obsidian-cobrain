@@ -8,6 +8,7 @@ jest.mock("obsidian", () => ({
 
 import { requestUrl } from "obsidian";
 import { ApiEmbedder, parseEmbeddingResponse } from "./apiEmbedder";
+import { IndexEndpointError } from "./embedder";
 import { Indexer } from "./indexer";
 import { VectorStore } from "./vectorStore";
 import type { CobrainSettings } from "../settings";
@@ -201,5 +202,28 @@ describe("嵌入请求限速", () => {
     await jest.advanceTimersByTimeAsync(1350);
     expect(await pending).toEqual([[1]]);
     expect(api).toHaveBeenCalledTimes(3);
+  });
+
+  test.each([
+    ["401 鉴权失败", { status: 401, text: "unauthorized" }],
+    ["402 余额不足", { status: 402, text: "payment required" }],
+    ["403 权限不足", { status: 403, text: "forbidden" }],
+    ["404 路由不存在", { status: 404, text: "not found" }],
+    ["429 配额耗尽", { status: 429, text: '{"error":{"code":"insufficient_quota"}}' }],
+    ["400 中文余额不足", { status: 400, text: '{"error":{"message":"账户余额不足，请充值"}}' }],
+  ])("端点级不可恢复错误直接抛出 IndexEndpointError 且不重试：%s", async (_label, response) => {
+    const embedder = new ApiEmbedder(settings);
+    api.mockResolvedValueOnce(response);
+    await expect(embedder.embedDocuments(["a"])).rejects.toBeInstanceOf(IndexEndpointError);
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(embedder.cooldownUntil).toBe(0);
+  });
+
+  test("普通 400（非配额/余额错误）只抛普通 Error，不归类为端点级错误", async () => {
+    const embedder = new ApiEmbedder(settings);
+    api.mockResolvedValueOnce({ status: 400, text: '{"error":{"message":"context length exceeded"}}' });
+    const err = await embedder.embedDocuments(["a"]).catch(e => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(IndexEndpointError);
   });
 });
